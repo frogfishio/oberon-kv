@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/kv"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "A small key-value store in one file, with ordered keys and all-or-nothing commits."
+keywords = ["oberon", "oberon-07z", "kv", "store", "settings"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "FORMAT.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/hash" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

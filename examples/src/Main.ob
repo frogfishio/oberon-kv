@@ -1,0 +1,38 @@
+MODULE Main;
+(* Keep a few settings in a file, and list the ones that belong to the editor. *)
+IMPORT KV, C := IO.Console, IO;
+
+PROCEDURE Save(VAR store: KV.Store): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := KV.Put(store, "theme", "dark");
+  IF status = KV.Ok THEN status := KV.Put(store, "editor.font", "Go Mono") END;
+  IF status = KV.Ok THEN status := KV.Put(store, "editor.tabs", "2") END;
+  IF status = KV.Ok THEN status := KV.Commit(store) END
+RETURN status
+END Save;
+
+PROCEDURE Show(store: KV.Store): INTEGER;
+VAR cursor: KV.Cursor; key, value: STRING; status: INTEGER;
+BEGIN
+  status := KV.Get(store, "theme", value);
+  IF status = KV.Ok THEN ASSERT(C.PrintLine("theme is " + value) = IO.Ok) END;
+  KV.Scan(store, "editor.", cursor);
+  WHILE KV.Next(cursor, key, value) = KV.Ok DO
+    ASSERT(C.PrintLine(key + " is " + value) = IO.Ok)
+  END
+RETURN status
+END Show;
+
+PROCEDURE main(): INTEGER;
+VAR store: KV.Store; status: INTEGER;
+BEGIN
+  DEFER KV.Discard(store);  (* does nothing once the store is closed *)
+  status := KV.OpenOrCreate(store, "settings.kv");
+  IF status = KV.Ok THEN status := Save(store) END;
+  IF status = KV.Ok THEN status := Show(store) END;
+  IF status = KV.Ok THEN status := KV.Close(store) END;
+  IF status # KV.Ok THEN ASSERT(C.PrintLine(KV.Describe(status)) = IO.Ok) END;
+  RETURN status
+END main;
+END Main.

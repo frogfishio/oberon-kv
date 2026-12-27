@@ -1,0 +1,404 @@
+(*! Settings, a cache, or the state of a small program that must survive a restart? This is enough. For several programs that write
+    to the same file, for queries, or for data larger than memory take a database, such as SQLite. *)
+(** A small key-value store in one file. Changes stay in memory until Commit publishes all of them, or none.
+
+    Open the store, use Put, Get, Delete and Scan, then Commit and Close. `DEFER KV.Discard(store)` before opening covers every way
+    out. Keys and values are STRING, or BYTES with the calls that end in Bytes. Both see the same entries.
+
+    One program writes to the file. There is no lock: Conflict finds many cases of a second writer, but does not make two writers safe.
+    All entries are kept in memory. Nothing is encrypted. *)
+MODULE KV;
+IMPORT Text;
+
+CONST
+  (** It worked. After any other status, variables that you passed in have their old values, unless a call says otherwise. *)
+  Ok* = 0;
+  (** The scan has no more entries. *)
+  End* = 1;
+  (** No such key. When opening: no such file or folder. *)
+  NotFound* = 2;
+  (** Create found something at the path. *)
+  Exists* = 3;
+  (** The store is not open. *)
+  Closed* = 4;
+  (** This variable already holds an open store, which stays open. *)
+  Busy* = 5;
+  (** Close refused, because there are changes: call Commit, Rollback or Discard first. *)
+  Unsaved* = 6;
+  (** The file is not as this store last saw it: somebody else changed or removed it. The changes are still in memory. Discard the
+      store, open it again, and apply them to the new content. *)
+  Conflict* = 7;
+  (** The new content may be in the file, but it is not certain to last. Commit again. *)
+  Uncertain* = 8;
+  (** A key needs at least one byte. *)
+  EmptyKey* = 9;
+  (** The entry is not valid text: use the call that ends in Bytes. *)
+  NotText* = 10;
+  (** The entry or the file is over one of the Limits, or over a limit of the system on the size of files. *)
+  TooLarge* = 11;
+  (** OpenWith: the limits or the mode make no sense. *)
+  InvalidRange* = 12;
+  (** The path is empty, contains a zero, or is too long. *)
+  InvalidPath* = 13;
+  (** The system refused access. *)
+  Denied* = 14;
+  (** The disk is full. *)
+  NoSpace* = 15;
+  (** The system refused memory for a store or a file. *)
+  NoMemory* = 16;
+  (** Any other refusal by the system. *)
+  Failed* = 17;
+  (** Something else is at the path, such as a folder or a file of another format. *)
+  NotAStore* = 18;
+  (** The file has a newer format, or the file system lacks something that a safe commit needs. *)
+  Unsupported* = 19;
+  (** The end of the file is missing. *)
+  Truncated* = 20;
+  (** The content of the file is damaged. *)
+  Corrupt* = 21;
+
+  (* What OpenWith expects to find at the path. *)
+  (** Mode of OpenWith: open the file. NotFound if there is none. *)
+  MustExist* = 1;
+  (** Mode of OpenWith: make an empty store. Exists if something is there. *)
+  MustBeNew* = 2;
+  (** Mode of OpenWith: open the file, or make an empty store if there is none. *)
+  EitherWay* = 3;
+
+  MaxLength = 2147483647;  (* the largest value any limit may take *)   (* LIMITS.md#largest-limit *)
+  Levels = 40;             (* runs of a store, more than any can need *)   (* LIMITS.md#levels-of-changes *)
+
+TYPE
+  (** The largest store that is accepted. Fill it with Defaults, change what you need, and pass it to OpenWith.
+
+      `maxEntries`: entries in the store.
+      `maxKeyBytes`, `maxValueBytes`: bytes in one key and in one value.
+      `maxFileBytes`: bytes in the file, header included; at least 28, an empty store. *)
+  Limits* = RECORD maxEntries*, maxKeyBytes*, maxValueBytes*, maxFileBytes*: INTEGER END;
+
+  (** An open store. Close it with Close or Discard. Copies are the same store, and all see it closed. *)
+  Store* = RECORD id: INTEGER END;
+
+  (** A place in a scan. It is a plain value and needs no closing. *)
+  Cursor* = RECORD id: INTEGER; started: BOOLEAN; prefix, last: BYTES END;
+
+  (* Entries in strict key order, one behind the other in data as in the file: two lengths, the key, the value. places has the place of
+     each in four bytes. *)
+  Run = RECORD data, places: BYTES; count: INTEGER; shut: BOOLEAN END;   (* shut: see Runs.ob *)
+
+  (* disk is the exact content last seen in the file. After an uncertain commit
+     the file may hold attempt instead. bytes is the size Commit would write. *)
+  Handle = POINTER TO State;
+  State = RECORD
+    id, count, bytes, changes, top: INTEGER;
+    path: STRING;
+    limits: Limits;
+    runs: ARRAY Levels OF Run;     (* up to top: the last commit, then the changes, see Runs.ob *)
+    disk, attempt: BYTES;
+    uncertain: BOOLEAN;
+    next: Handle
+  END;
+
+VAR stores: Handle; lastId: INTEGER;
+
+(* Identities are never used twice, so a stale copy finds nothing. *)
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN
+  s := stores;
+  WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+PROCEDURE Attach(s: Handle; VAR store: Store);
+BEGIN
+  INC(lastId); s.id := lastId; s.next := stores; stores := s; store.id := s.id
+END Attach;
+
+PROCEDURE Detach(s: Handle);
+VAR p: Handle;
+BEGIN
+  IF stores = s THEN stores := s.next
+  ELSE
+    p := stores;
+    WHILE p.next # s DO p := p.next END;
+    p.next := s.next
+  END;
+  FREE(s)
+END Detach;
+
+PROCEDURE Dirty(s: Handle): BOOLEAN;
+RETURN (s.changes > 0) OR s.uncertain
+END Dirty;
+
+(** Set the limits that Open, Create and OpenOrCreate use: 16384 entries, 1 KiB for a key, 1 MiB for a value, 16 MiB for the file. *)
+PROCEDURE Defaults*(VAR limits: Limits);
+BEGIN
+  limits.maxEntries := 16384; limits.maxKeyBytes := 1024;   (* LIMITS.md#defaults *)
+  limits.maxValueBytes := 1048576; limits.maxFileBytes := 16777216   (* LIMITS.md#defaults *)
+END Defaults;
+
+PROCEDURE ValidLimits(l: Limits): BOOLEAN;
+RETURN (l.maxEntries >= 0) & (l.maxEntries <= MaxLength)
+     & (l.maxKeyBytes > 0) & (l.maxKeyBytes <= MaxLength)
+     & (l.maxValueBytes >= 0) & (l.maxValueBytes <= MaxLength)
+     & (l.maxFileBytes >= HeaderSize) & (l.maxFileBytes <= MaxLength)
+END ValidLimits;
+
+(** Open the store at `path` with limits of your own. `mode` is MustExist, MustBeNew or EitherWay. InvalidRange: the mode or the
+    limits make no sense. If the status is not Ok, `store` is unchanged, and so is a file that was there. After Uncertain an empty
+    store may be at the path, as for Create. *)
+PROCEDURE OpenWith*(VAR store: Store; path: STRING; mode: INTEGER; limits: Limits): INTEGER;
+VAR status: INTEGER; s: Handle;
+BEGIN
+  IF Find(store.id) # NIL THEN status := Busy
+  ELSIF (mode < MustExist) OR (mode > EitherWay) OR ~ValidLimits(limits) THEN status := InvalidRange
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := NoMemory
+    ELSE
+      s.path := path; s.limits := limits; status := NotFound;
+      IF mode # MustBeNew THEN status := Load(s) END;
+      IF (status = NotFound) & (mode # MustExist) THEN
+        status := MakeFile(s);
+        (* Another program created it first, which EitherWay does not mind. *)
+        IF ((status = Exists) OR (status = Conflict)) & (mode = EitherWay) THEN status := Load(s) END
+      END;
+      IF status = Ok THEN Attach(s, store) ELSE FREE(s) END
+    END
+  END
+RETURN status
+END OpenWith;
+
+(** Open a store that exists. NotFound if there is no file. Any number of programs may read it, but only one may write: nothing here
+    keeps a second writer out. *)
+PROCEDURE Open*(VAR store: Store; path: STRING): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN OpenWith(store, path, MustExist, limits)
+END Open;
+
+(** Make a new, empty store. The file is there when this returns Ok. Exists if
+    anything is at path already. After Uncertain the store is not open, but its
+    empty file may be there. *)
+PROCEDURE Create*(VAR store: Store; path: STRING): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN OpenWith(store, path, MustBeNew, limits)
+END Create;
+
+(** Open the store, or make an empty one if there is no file. A file that is
+    there but damaged is refused, never replaced. *)
+PROCEDURE OpenOrCreate*(VAR store: Store; path: STRING): INTEGER;
+VAR limits: Limits;
+BEGIN Defaults(limits)
+RETURN OpenWith(store, path, EitherWay, limits)
+END OpenOrCreate;
+
+(** Close the store. Unsaved, and still open, if it has changes to commit. *)
+PROCEDURE Close*(VAR store: Store): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed
+  ELSIF Dirty(s) THEN status := Unsaved
+  ELSE Detach(s); store.id := 0; status := Ok
+  END
+RETURN status
+END Close;
+
+(** Close the store and forget any changes not committed. Does nothing to a
+    store that is not open, so it can be deferred before opening. *)
+PROCEDURE Discard*(VAR store: Store);
+VAR s: Handle;
+BEGIN
+  s := Find(store.id);
+  IF s # NIL THEN Detach(s) END;
+  store.id := 0
+END Discard;
+
+(** Publish every change in one step. On Ok the file holds exactly what the store holds, and the system was asked to put it on the disk
+    and agreed. Without a change the file is only read, and Conflict tells if it is another one or gone. On any other status the changes
+    are kept for another try, and the file is as it was, except that after Uncertain it may hold the new content. Commit again to settle
+    it.
+
+    One program writes. Conflict finds many cases of a second writer, but does not make two writers safe: if both commit in the same
+    moment, both can get Ok, and the changes of one are lost. *)
+PROCEDURE Commit*(VAR store: Store): INTEGER;
+VAR s: Handle; next: Run; status: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed
+  ELSIF ~Dirty(s) THEN status := Untouched(s)
+  ELSE Encode(s, next); status := Publish(s, next)
+  END
+RETURN status
+END Commit;
+
+(** Go back to the last commit and stay open. If the last Commit was Uncertain, commit once more, so that the file agrees with the
+    store. *)
+PROCEDURE Rollback*(VAR store: Store): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed ELSE Revert(s); status := Ok END
+RETURN status
+END Rollback;
+
+(** Whether there is anything to commit. FALSE for a store that is not open. *)
+PROCEDURE Changed*(store: Store): BOOLEAN;
+VAR s: Handle;
+BEGIN s := Find(store.id)
+RETURN (s # NIL) & Dirty(s)
+END Changed;
+
+(** How many entries the store holds. 0 for a store that is not open. *)
+PROCEDURE Count*(store: Store): INTEGER;
+VAR s: Handle; n: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s # NIL THEN n := s.count END
+RETURN n
+END Count;
+
+(** The same as Put for BYTES. *)
+PROCEDURE PutBytes*(VAR store: Store; key, value: BYTES): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed
+  ELSIF LEN(key) = 0 THEN status := EmptyKey
+  ELSE status := Assign(s, key, value)
+  END
+RETURN status
+END PutBytes;
+
+(** Set `key` to `value`, or add it if it is new. An empty value is allowed. EmptyKey, TooLarge, Closed and NoMemory change nothing.
+    The file changes only with Commit. *)
+PROCEDURE Put*(VAR store: Store; key, value: STRING): INTEGER;
+RETURN PutBytes(store, Text.Encode(key), Text.Encode(value))
+END Put;
+
+(** The same as Get for BYTES. Every entry can be read this way. *)
+PROCEDURE GetBytes*(store: Store; key: BYTES; VAR value: BYTES): INTEGER;
+VAR s: Handle; status, level, i: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed
+  ELSIF LEN(key) = 0 THEN status := EmptyKey
+  ELSE
+    IF Lookup(s, key, s.top, level, i) THEN value := ValueAt(s.runs[level], i); status := Ok ELSE status := NotFound END
+  END
+RETURN status
+END GetBytes;
+
+(** Look up `key`. NotFound if it is not there, and NotText if the value is not valid text. `value` changes only on Ok. *)
+PROCEDURE Get*(store: Store; key: STRING; VAR value: STRING): INTEGER;
+VAR data: BYTES; status, at: INTEGER;
+BEGIN
+  status := GetBytes(store, Text.Encode(key), data);
+  IF (status = Ok) & (Text.Decode(data, value, at) # 0) THEN status := NotText END
+RETURN status
+END Get;
+
+(** The same as Delete for BYTES. *)
+PROCEDURE DeleteBytes*(VAR store: Store; key: BYTES): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  s := Find(store.id);
+  IF s = NIL THEN status := Closed
+  ELSIF LEN(key) = 0 THEN status := EmptyKey
+  ELSE status := Erase(s, key)
+  END
+RETURN status
+END DeleteBytes;
+
+(** Remove `key`. NotFound if it is not there. The file changes only with Commit. *)
+PROCEDURE Delete*(VAR store: Store; key: STRING): INTEGER;
+RETURN DeleteBytes(store, Text.Encode(key))
+END Delete;
+
+(** The same as Scan for BYTES. *)
+PROCEDURE ScanBytes*(store: Store; prefix: BYTES; VAR cursor: Cursor);
+BEGIN
+  cursor.id := store.id; cursor.started := FALSE;
+  cursor.prefix := prefix; cursor.last := prefix
+END ScanBytes;
+
+(** Start a walk over the entries whose key begins with `prefix`, in the order of the keys. An empty prefix gives every entry. Then
+    call Next until it does not return Ok. *)
+PROCEDURE Scan*(store: Store; prefix: STRING; VAR cursor: Cursor);
+BEGIN ScanBytes(store, Text.Encode(prefix), cursor)
+END Scan;
+
+(* The next entry, or its status. *)
+PROCEDURE Ahead(cursor: Cursor; VAR key, value: BYTES): INTEGER;
+VAR s: Handle; status, level, i: INTEGER;
+BEGIN
+  s := Find(cursor.id); status := End;
+  IF s = NIL THEN status := Closed
+  ELSIF Near(s, cursor.last, ~cursor.started, TRUE, level, i) THEN
+    key := KeyAt(s.runs[level], i); IF HasPrefix(key, cursor.prefix) THEN value := ValueAt(s.runs[level], i); status := Ok END
+  END
+RETURN status
+END Ahead;
+
+(** The next entry, or End. Anything but Ok changes nothing, so the call after a
+    loop that stopped reports the same status again. The store may be changed
+    during a scan: Next gives the first key after the last one it gave.
+    One search finds it, however many entries were deleted before it. *)
+PROCEDURE NextBytes*(VAR cursor: Cursor; VAR key, value: BYTES): INTEGER;
+VAR k, v: BYTES; status: INTEGER;
+BEGIN
+  status := Ahead(cursor, k, v);
+  IF status = Ok THEN
+    cursor.last := k; cursor.started := TRUE; key := k; value := v
+  END
+RETURN status
+END NextBytes;
+
+(** As NextBytes. NotText stays in front of the entry, for NextBytes to take. *)
+PROCEDURE Next*(VAR cursor: Cursor; VAR key, value: STRING): INTEGER;
+VAR rawKey, rawValue: BYTES; k, v: STRING; status, at: INTEGER;
+BEGIN
+  status := Ahead(cursor, rawKey, rawValue);
+  IF status = Ok THEN
+    IF (Text.Decode(rawKey, k, at) # 0) OR (Text.Decode(rawValue, v, at) # 0) THEN status := NotText
+    ELSE cursor.last := rawKey; cursor.started := TRUE; key := k; value := v
+    END
+  END
+RETURN status
+END Next;
+
+(** A sentence for every status, to show to a person. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "it worked"
+  | End: s := "there are no more entries"
+  | NotFound: s := "there is no such key or file"
+  | Exists: s := "there is already a file at this path"
+  | Closed: s := "the store is not open"
+  | Busy: s := "this variable already holds an open store"
+  | Unsaved: s := "the store has changes that are not committed"
+  | Conflict: s := "the file was changed or removed by someone else"
+  | Uncertain: s := "the new content may be in the file, but it is not certain to last"
+  | EmptyKey: s := "a key cannot be empty"
+  | NotText: s := "the entry is not UTF-8 text"
+  | TooLarge: s := "the store, a key or a value is over its limit"
+  | InvalidRange: s := "the limits or the mode are not valid"
+  | InvalidPath: s := "the path is not valid"
+  | Denied: s := "the system refused access"
+  | NoSpace: s := "the disk is full"
+  | NoMemory: s := "there is not enough memory"
+  | Failed: s := "the system could not read or write the file"
+  | NotAStore: s := "the file is not a key-value store"
+  | Unsupported: s := "the file format or the file system is not supported"
+  | Truncated: s := "the end of the file is missing"
+  | Corrupt: s := "the file is damaged"
+  ELSE s := "unknown status"
+  END
+RETURN s
+END Describe;
+END KV.

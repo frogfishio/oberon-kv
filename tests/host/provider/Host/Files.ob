@@ -1,0 +1,139 @@
+MODULE Host.Files;
+(* A Host.Files that keeps its files in memory and fails when Disk says so. It
+   follows the rules of the compiler's platform/FILES.md that IO.Files uses. *)
+IMPORT Disk;
+
+CONST Missing = 3; Exists = 4; Inactive = 9; Unsupported = 12;
+
+TYPE
+  Handle* = RECORD open: BOOLEAN; name: STRING; at: INTEGER END;
+  Stage* = RECORD from, to: STRING END;
+
+PROCEDURE Begin(VAR h: Handle; name: STRING);
+BEGIN h.open := TRUE; h.name := name; h.at := 0
+END Begin;
+
+PROCEDURE OpenRead*(VAR h: Handle; path: STRING): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  why := Disk.Asked(Disk.Open);
+  IF why = 0 THEN IF Disk.Exists(path) THEN Begin(h, path) ELSE why := Missing END END
+RETURN why
+END OpenRead;
+
+PROCEDURE Create*(VAR h: Handle; path: STRING): INTEGER;
+VAR why: INTEGER; none: BYTES;
+BEGIN
+  IF Disk.Exists(path) THEN why := Exists ELSE Disk.Put(path, none); Begin(h, path) END
+RETURN why
+END Create;
+
+PROCEDURE OpenTruncate*(VAR h: Handle; path: STRING): INTEGER;
+RETURN Unsupported
+END OpenTruncate;
+
+PROCEDURE OpenAppend*(VAR h: Handle; path: STRING): INTEGER;
+RETURN Unsupported
+END OpenAppend;
+
+PROCEDURE Close*(VAR h: Handle): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  IF h.open THEN h.open := FALSE; why := Disk.Asked(Disk.Shut) ELSE why := Inactive END
+RETURN why
+END Close;
+
+PROCEDURE ReadSome*(VAR h: Handle; VAR dst: ARRAY OF BYTE; start, count: INTEGER;
+                    VAR n, reason: INTEGER): INTEGER;
+VAR data: BYTES; status: INTEGER;
+BEGIN
+  n := 0; reason := Disk.Asked(Disk.Read); data := Disk.Get(h.name);
+  IF reason # 0 THEN status := 6
+  ELSIF h.at = LEN(data) THEN status := 1
+  ELSE
+    WHILE (n < count) & (h.at < LEN(data)) DO dst[start + n] := data[h.at]; INC(n); INC(h.at) END;
+    status := 0
+  END
+RETURN status
+END ReadSome;
+
+(* At most 7 bytes at a time, so every commit takes several writes. *)
+PROCEDURE WriteSome*(VAR h: Handle; src: ARRAY OF BYTE; start, count: INTEGER;
+                     VAR n, reason: INTEGER): INTEGER;
+VAR data: BYTES; one: ARRAY 1 OF BYTE; status: INTEGER;
+BEGIN
+  n := 0; reason := Disk.Asked(Disk.Write);
+  IF reason = 11 THEN status := 4
+  ELSIF reason # 0 THEN status := 6
+  ELSE
+    data := Disk.Get(h.name);
+    WHILE (n < count) & (n < 7) DO one[0] := src[start + n]; data := data + BYTES(one); INC(n) END;
+    Disk.Put(h.name, data); status := 0
+  END
+RETURN status
+END WriteSome;
+
+PROCEDURE Size*(VAR h: Handle; VAR bytes: INTEGER): INTEGER;
+RETURN Unsupported
+END Size;
+
+PROCEDURE Seek*(VAR h: Handle; offset: INTEGER): INTEGER;
+RETURN Unsupported
+END Seek;
+
+PROCEDURE Truncate*(VAR h: Handle; length: INTEGER): INTEGER;
+RETURN Unsupported
+END Truncate;
+
+PROCEDURE Sync*(VAR h: Handle): INTEGER;
+RETURN Disk.Asked(Disk.Flush)
+END Sync;
+
+PROCEDURE Remove*(path: STRING): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  IF Disk.Exists(path) THEN Disk.Drop(path) ELSE why := Missing END
+RETURN why
+END Remove;
+
+PROCEDURE Rename*(from, to: STRING; replace: BOOLEAN): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  why := Disk.Asked(Disk.Move);
+  IF why = 0 THEN
+    IF Disk.Exists(to) & ~replace THEN why := Exists
+    ELSE Disk.Put(to, Disk.Get(from)); Disk.Drop(from)
+    END
+  END
+RETURN why
+END Rename;
+
+PROCEDURE CreateStage*(VAR ticket: Stage; VAR h: Handle; path: STRING): INTEGER;
+BEGIN ticket.from := path + ".stage"; ticket.to := path
+RETURN Create(h, ticket.from)
+END CreateStage;
+
+(* Publication: 1 not published, 2 published, 3 unknown. *)
+PROCEDURE Install*(VAR ticket: Stage; VAR publication: INTEGER): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  why := Disk.Asked(Disk.Install); publication := 1;
+  IF (why = 0) OR Disk.unknown & Disk.lands THEN
+    Disk.Put(ticket.to, Disk.Get(ticket.from)); Disk.Drop(ticket.from); publication := 2
+  END;
+  IF (why # 0) & Disk.unknown THEN publication := 3; Disk.Settled END
+RETURN why
+END Install;
+
+PROCEDURE InstallDurable*(VAR ticket: Stage; VAR publication, directoryReason: INTEGER): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  why := Install(ticket, publication); directoryReason := 0;
+  IF publication = 2 THEN directoryReason := Disk.Asked(Disk.Folder) END
+RETURN why
+END InstallDurable;
+
+PROCEDURE Cleanup*(VAR ticket: Stage): INTEGER;
+RETURN Remove(ticket.from)
+END Cleanup;
+END Host.Files.

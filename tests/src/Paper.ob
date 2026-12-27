@@ -1,0 +1,150 @@
+MODULE Paper;
+(* An independent reader and writer of the file format, from FORMAT.md alone. It
+   shares no code with the library: entries are in a plain list, and the checksum is
+   worked out bit by bit. Also a maker of the files in Fixtures, right and wrong
+   ones. *)
+IMPORT Kit;
+
+CONST Most = 200;
+
+TYPE Entries* = RECORD count*: INTEGER; key*, value*: ARRAY Most OF BYTES END;      (* In rising order of the keys. *)
+
+(* CRC-32/ISO-HDLC, one bit at a time. *)
+PROCEDURE CRC*(data: BYTES): INTEGER;
+VAR sum, i, bit: INTEGER;
+BEGIN
+  sum := 0FFFFFFFFH;
+  FOR i := 0 TO LEN(data) - 1 DO
+    sum := ORD(BITS(sum) / BITS(data[i]));
+    FOR bit := 1 TO 8 DO IF ODD(sum) THEN sum := ORD(BITS(sum DIV 2) / BITS(0EDB88320H)) ELSE sum := sum DIV 2 END END
+  END
+RETURN 0FFFFFFFFH - sum
+END CRC;
+
+PROCEDURE Number(n: INTEGER): BYTES;
+RETURN Kit.One(n DIV 16777216) + Kit.One(n DIV 65536 MOD 256) + Kit.One(n DIV 256 MOD 256) + Kit.One(n MOD 256)
+END Number;
+
+PROCEDURE NumberAt(data: BYTES; at: INTEGER): INTEGER;
+RETURN ((data[at] * 256 + data[at + 1]) * 256 + data[at + 2]) * 256 + data[at + 3]
+END NumberAt;
+
+(* The bytes from from up to end. *)
+PROCEDURE Slice(data: BYTES; from, end: INTEGER): BYTES;
+VAR part: BYTES;
+BEGIN WHILE from < end DO part := part + Kit.One(data[from]); INC(from) END
+RETURN part
+END Slice;
+
+(* Byte by byte, as unsigned numbers. The start of a key comes first. *)
+PROCEDURE Before(a, b: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN i := 0; WHILE (i < LEN(a)) & (i < LEN(b)) & (a[i] = b[i]) DO INC(i) END
+RETURN (i < LEN(b)) & ((i = LEN(a)) OR (a[i] < b[i]))
+END Before;
+
+PROCEDURE Record*(key, value: BYTES): BYTES;
+RETURN Number(LEN(key)) + Number(LEN(value)) + key + value
+END Record;
+
+PROCEDURE Find*(e: Entries; key: BYTES): INTEGER;
+VAR i, found: INTEGER;
+BEGIN found := -1; FOR i := 0 TO e.count - 1 DO IF e.key[i] = key THEN found := i END END
+RETURN found
+END Find;
+
+PROCEDURE Put*(VAR e: Entries; key, value: BYTES);
+VAR i: INTEGER;
+BEGIN
+  i := Find(e, key);
+  IF i < 0 THEN
+    i := e.count; INC(e.count); WHILE (i > 0) & Before(key, e.key[i - 1]) DO e.key[i] := e.key[i - 1]; e.value[i] := e.value[i - 1]; DEC(i) END; e.key[i] := key
+  END;
+  e.value[i] := value
+END Put;
+
+PROCEDURE Delete*(VAR e: Entries; at: INTEGER);
+VAR i: INTEGER;
+BEGIN DEC(e.count); FOR i := at TO e.count - 1 DO e.key[i] := e.key[i + 1]; e.value[i] := e.value[i + 1] END
+END Delete;
+
+PROCEDURE Same*(a, b: Entries): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN same := a.count = b.count; IF same THEN FOR i := 0 TO a.count - 1 DO same := same & (a.key[i] = b.key[i]) & (a.value[i] = b.value[i]) END END
+RETURN same
+END Same;
+
+(* A file around any body, right or wrong. *)
+PROCEDURE Frame(body: BYTES; version, count, length, sum: INTEGER): BYTES;
+VAR head: BYTES;
+BEGIN head := BYTES("OBERONKV"::bytes) + Number(version) + Number(count) + Number(length) + Number(sum)
+RETURN head + Number(CRC(head)) + body
+END Frame;
+
+PROCEDURE Usual(body: BYTES; count: INTEGER): BYTES;
+RETURN Frame(body, 1, count, LEN(body), CRC(body))
+END Usual;
+
+PROCEDURE Written*(e: Entries): BYTES;
+VAR body: BYTES; i: INTEGER;
+BEGIN FOR i := 0 TO e.count - 1 DO body := body + Record(e.key[i], e.value[i]) END
+RETURN Usual(body, e.count)
+END Written;
+
+(* FALSE if anything in the file is not as FORMAT.md says. *)
+PROCEDURE Read*(data: BYTES; VAR e: Entries): BOOLEAN;
+VAR good: BOOLEAN; body, key, last: BYTES; i, at, k, v: INTEGER;
+BEGIN
+  e.count := 0; good := (LEN(data) >= 28) & (Slice(data, 0, 8) = BYTES("OBERONKV"::bytes));
+  good := good & (CRC(Slice(data, 0, 24)) = NumberAt(data, 24)) & (NumberAt(data, 8) = 1) & (NumberAt(data, 16) = LEN(data) - 28);
+  IF good THEN
+    body := Slice(data, 28, LEN(data)); good := CRC(body) = NumberAt(data, 20); at := 0; i := 0;
+    WHILE good & (i < NumberAt(data, 12)) DO
+      good := at + 8 <= LEN(body);
+      IF good THEN
+        k := NumberAt(body, at); v := NumberAt(body, at + 4); INC(at, 8); good := at + k + v <= LEN(body);
+        IF good THEN
+          key := Slice(body, at, at + k); good := Before(last, key); last := key;
+          e.key[i] := key; e.value[i] := Slice(body, at + k, at + k + v); INC(at, k + v); INC(i); e.count := i
+        END
+      END
+    END;
+    good := good & (at = LEN(body))
+  END
+RETURN good
+END Read;
+
+(* The files of Fixtures, in its order. *)
+PROCEDURE Fixture*(i: INTEGER): BYTES;
+VAR a, b, c, file: BYTES; e: Entries;
+BEGIN
+  a := Record(BYTES("a"::bytes), BYTES("1"::bytes)); b := Record(BYTES("b"::bytes), BYTES(""::bytes)); c := Record(BYTES("c"::bytes), BYTES("3"::bytes)); e.count := 0;
+  CASE i OF
+    0: file := Written(e)
+  | 1: Put(e, BYTES("b"::bytes), BYTES(""::bytes)); Put(e, BYTES("a"::bytes), BYTES("1"::bytes)); Put(e, BYTES("é"::bytes), BYTES("ü€😀"::bytes)); file := Written(e)
+  | 2: Put(e, Kit.One(0), Kit.One(255) + Kit.One(0)); Put(e, BYTES("a\0b"::bytes), BYTES("x"::bytes)); Put(e, Kit.One(255) + Kit.One(254), Kit.One(128));
+      Put(e, BYTES("a"::bytes), BYTES(""::bytes)); file := Written(e)
+  | 3: Put(e, BYTES("a"::bytes), BYTES("1"::bytes)); Put(e, BYTES("b"::bytes), Kit.One(195)); Put(e, BYTES("c"::bytes), BYTES("3"::bytes)); file := Written(e)
+  | 4: file := Usual(a + a, 2)
+  | 5: file := Usual(b + a, 2)
+  | 6: file := Usual(Record(BYTES(""::bytes), BYTES("1"::bytes)), 1)
+  | 7: file := Usual(Number(3) + Number(0) + BYTES("a1"::bytes), 1)
+  | 8: file := Usual(Number(1) + Number(3) + BYTES("a1"::bytes), 1)
+  | 9: file := Usual(Number(1) + Number(0FFFFFFFFH) + BYTES("a1"::bytes), 1)
+  | 10: file := Usual(Number(0FFFFFFFFH) + Number(1) + BYTES("a1"::bytes), 1)
+  | 11: file := Usual(a + c, 3)
+  | 12: file := Usual(a, 0FFFFFFFFH)
+  | 13: file := Usual(a + c, 1)
+  | 14: file := Usual(a + Slice(c, 0, 7), 2)
+  | 15: file := Frame(a, 0, 1, LEN(a), CRC(a))
+  | 16: file := Frame(a, 2, 1, LEN(a), CRC(a))
+  | 17: file := Frame(a, 1, 1, LEN(a) + 1, CRC(a))
+  | 18: file := Frame(a, 1, 1, LEN(a) - 1, CRC(a))
+  | 19: file := Usual(a, 1) + Kit.One(0)
+  | 20: file := Frame(a, 1, 1, LEN(a), ORD(BITS(CRC(a)) / BITS(1)))
+  | 21: file := Usual(a, 1); file := Slice(file, 0, 24) + Number(0) + a
+  | 22: file := BYTES("theme = dark\n"::bytes)
+  END
+RETURN file
+END Fixture;
+END Paper.

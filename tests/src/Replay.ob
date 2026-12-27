@@ -1,0 +1,124 @@
+MODULE Replay;
+(* Random operations from a seed, checked against the plain list of Paper, and each file against what Paper writes and reads. *)
+IMPORT KV, Kit, Paper, Random;
+
+VAR store: KV.Store;
+
+PROCEDURE Size(n: INTEGER): BYTES;
+RETURN Kit.One(0) + Kit.One(0) + Kit.One(0) + Kit.One(n)
+END Size;
+
+PROCEDURE Scanned(prefix: BYTES): INTEGER;
+VAR cursor: KV.Cursor; key, value, all: BYTES;
+BEGIN
+  KV.ScanBytes(store, prefix, cursor);
+  WHILE KV.NextBytes(cursor, key, value) = KV.Ok DO
+    all := all + Size(LEN(key)) + Size(LEN(value)) + key + value
+  END;
+  ASSERT(KV.NextBytes(cursor, key, value) = KV.End)
+RETURN Paper.CRC(all)
+END Scanned;
+
+PROCEDURE Fresh(seed, steps: INTEGER);
+VAR r: Random.State; now, saved, read: Paper.Entries; keys: ARRAY 90 OF BYTES; key, value, got, all: BYTES; i, k, at, op, status, size: INTEGER;
+
+  PROCEDURE Below(n: INTEGER): INTEGER;
+  RETURN (Random.Next(r) DIV 1024) MOD n
+  END Below;
+
+  (* 0, a, b, both bytes of é, or 255, so that keys share their starts. *)
+  PROCEDURE Letters(count: INTEGER): BYTES;
+  VAR s: BYTES;
+  BEGIN
+    WHILE count > 0 DO
+      CASE Below(5) OF 0: s := s + Kit.One(0) | 1: s := s + Kit.One(97) | 2: s := s + Kit.One(98) | 3: s := s + Kit.One(195) + Kit.One(169) | 4: s := s + Kit.One(255) END;
+      DEC(count)
+    END
+  RETURN s
+  END Letters;
+
+  PROCEDURE StartsWith(s, prefix: BYTES): BOOLEAN;
+  VAR i: INTEGER;
+  BEGIN i := 0; WHILE (i < LEN(prefix)) & (i < LEN(s)) & (s[i] = prefix[i]) DO INC(i) END
+  RETURN i = LEN(prefix)
+  END StartsWith;
+
+BEGIN
+  Random.Seed(r, seed); FOR i := 0 TO 89 DO keys[i] := Letters(1 + Below(4)) END;
+  now.count := 0; saved := now; ASSERT(KV.Create(store, "fresh.kv") = KV.Ok);
+  FOR i := 1 TO steps DO
+    op := Below(100); key := keys[Below(90)]; at := Paper.Find(now, key);
+    IF op < 38 THEN
+      value := BYTES(""::bytes); size := Below(12); FOR k := 1 TO size DO value := value + Kit.One(Below(256)) END;
+      ASSERT(KV.PutBytes(store, key, value) = KV.Ok); Paper.Put(now, key, value)
+    ELSIF op < 62 THEN
+      status := KV.DeleteBytes(store, key); ASSERT((status = KV.Ok) = (at >= 0)); ASSERT((status = KV.NotFound) = (at < 0)); IF at >= 0 THEN Paper.Delete(now, at) END
+    ELSIF op < 78 THEN
+      status := KV.GetBytes(store, key, got); ASSERT((status = KV.Ok) = (at >= 0)); IF at >= 0 THEN ASSERT(got = now.value[at]) ELSE ASSERT(status = KV.NotFound) END
+    ELSIF op < 86 THEN
+      key := Letters(Below(3)); all := BYTES(""::bytes); FOR k := 0 TO now.count - 1 DO IF StartsWith(now.key[k], key) THEN all := all + Paper.Record(now.key[k], now.value[k]) END END;
+      ASSERT(Scanned(key) = Paper.CRC(all))
+    ELSIF op < 90 THEN ASSERT((KV.Changed(store) = ~Paper.Same(now, saved)) & (KV.Count(store) = now.count))
+    ELSIF op < 94 THEN ASSERT(KV.Rollback(store) = KV.Ok); now := saved
+    ELSIF op < 98 THEN
+      ASSERT(KV.Commit(store) = KV.Ok); saved := now; got := Kit.Read("fresh.kv");
+      ASSERT(got = Paper.Written(now)); ASSERT(Paper.Read(got, read) & Paper.Same(read, now))
+    ELSE KV.Discard(store); ASSERT(KV.Open(store, "fresh.kv") = KV.Ok); now := saved END
+  END;
+  KV.Discard(store); Kit.Remove("fresh.kv")
+END Fresh;
+
+(* Whole stretches put and deleted, seldom committed, so that many changes lie over each other. Every deleted entry may be looked for from
+   inside the gap that it leaves. *)
+PROCEDURE Stretches(seed, rounds: INTEGER);
+CONST Keys = 180;
+VAR r: Random.State; now, saved: Paper.Entries; round, op, first, count, step, i, k, at: INTEGER;
+
+  PROCEDURE Below(n: INTEGER): INTEGER;
+  RETURN (Random.Next(r) DIV 1024) MOD n
+  END Below;
+
+  (* Every third key begins with the key before it. *)
+  PROCEDURE Name(k: INTEGER): BYTES;
+  VAR s: BYTES;
+  BEGIN s := Kit.One(k DIV 3); IF k MOD 3 > 0 THEN s := s + Kit.One(7) END; IF k MOD 3 > 1 THEN s := s + Kit.One(0) END
+  RETURN s
+  END Name;
+
+  (* The first entry from key on that begins with it, as the plain list says. *)
+  PROCEDURE Probe(key: BYTES);
+  VAR c: KV.Cursor; got, value: BYTES; k, n: INTEGER; begins: BOOLEAN;
+  BEGIN
+    k := 0; WHILE (k < now.count) & (now.key[k] < key) DO INC(k) END;
+    begins := (k < now.count) & (LEN(now.key[k]) >= LEN(key)); n := 0;
+    WHILE begins & (n < LEN(key)) DO begins := now.key[k][n] = key[n]; INC(n) END;
+    KV.ScanBytes(store, key, c);
+    IF begins THEN ASSERT((KV.NextBytes(c, got, value) = KV.Ok) & (got = now.key[k]) & (value = now.value[k]))
+    ELSE ASSERT(KV.NextBytes(c, got, value) = KV.End)
+    END
+  END Probe;
+
+BEGIN
+  Random.Seed(r, seed); now.count := 0; saved := now; ASSERT(KV.Create(store, "stretch.kv") = KV.Ok);
+  FOR round := 1 TO rounds DO
+    op := Below(100); first := Below(Keys); count := 1 + Below(40); step := 1 + Below(3); IF ODD(Below(2)) THEN step := -step END;
+    FOR i := 0 TO count - 1 DO
+      k := (first + i * step) MOD Keys; at := Paper.Find(now, Name(k));
+      IF op < 45 THEN ASSERT(KV.PutBytes(store, Name(k), Kit.One(round MOD 256)) = KV.Ok); Paper.Put(now, Name(k), Kit.One(round MOD 256))
+      ELSIF at >= 0 THEN ASSERT(KV.DeleteBytes(store, Name(k)) = KV.Ok); Paper.Delete(now, at); Probe(Name(k))
+      ELSE ASSERT(KV.DeleteBytes(store, Name(k)) = KV.NotFound)
+      END
+    END;
+    Probe(BYTES(""::bytes)); Probe(Name(Below(Keys))); ASSERT((KV.Count(store) = now.count) & (KV.Changed(store) = ~Paper.Same(now, saved)));
+    IF op MOD 25 = 0 THEN ASSERT(KV.Commit(store) = KV.Ok); saved := now; ASSERT(Kit.Read("stretch.kv") = Paper.Written(now))
+    ELSIF op MOD 25 = 1 THEN ASSERT(KV.Rollback(store) = KV.Ok); now := saved
+    END;
+    FOR k := 0 TO Keys - 1 BY 7 DO Probe(Name(k)) END
+  END;
+  KV.Discard(store); Kit.Remove("stretch.kv")
+END Stretches;
+
+PROCEDURE Run*;
+BEGIN Fresh(20261227, 1500); Fresh(20261228, 1500); Stretches(1, 1500); Stretches(2, 1500)
+END Run;
+END Replay.

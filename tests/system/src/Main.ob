@@ -1,0 +1,159 @@
+MODULE Main;
+(* Commits that the real system refuses or interrupts. The program starts itself
+   again as a child with a small file size limit, and as one that is killed. It
+   needs /bin/sh, /bin/chmod, /bin/ln and /usr/bin/mkfifo, and must not run as root. *)
+IMPORT KV, F := IO.Files, D := IO.Directories, IO, P := Process.Children, Process, Text;
+
+CONST Writers = 25; Entries = 40;
+
+PROCEDURE Shell(command, zero, one: STRING);
+VAR args: ARRAY 4 OF STRING; child: P.Child; outcome: P.Outcome;
+BEGIN
+  args[0] := "-c"; args[1] := command; args[2] := zero; args[3] := one;
+  ASSERT(P.Start(child, "/bin/sh", args, 4) = P.Ok);
+  ASSERT(P.Wait(child, 20000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome))
+END Shell;
+
+PROCEDURE Mode(path, mode: STRING);
+BEGIN Shell("exec /bin/chmod $1 $0", path, mode)
+END Mode;
+
+PROCEDURE Read(path: STRING): BYTES;
+VAR report: F.Report; data: BYTES;
+BEGIN ASSERT(F.ReadAll(path, 1000000, data, report) = IO.Ok)
+RETURN data
+END Read;
+
+PROCEDURE Files(folder: STRING): INTEGER;
+VAR cursor: D.Cursor; entry: D.Entry; n: INTEGER;
+BEGIN
+  ASSERT(D.Open(cursor, folder) = IO.Ok);
+  WHILE D.Next(cursor, entry) DO INC(n) END;
+  ASSERT(D.Close(cursor) = IO.Ok)
+RETURN n
+END Files;
+
+PROCEDURE Locked;
+VAR store, other: KV.Store; value: STRING; before: BYTES; why: INTEGER;
+BEGIN
+  ASSERT(D.Create("locked", why) = IO.Ok);
+  ASSERT(KV.Create(store, "locked/a.kv") = KV.Ok); before := Read("locked/a.kv");
+  ASSERT(KV.Put(store, "k", "v") = KV.Ok);
+  Mode("locked", "500");
+  ASSERT(KV.Commit(store) = KV.Denied);
+  ASSERT(KV.Create(other, "locked/b.kv") = KV.Denied);
+  ASSERT(KV.Changed(store) & (KV.Close(store) = KV.Unsaved));
+  ASSERT(Read("locked/a.kv") = before);
+  Mode("locked", "700");
+  ASSERT(KV.Commit(store) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  Mode("locked/a.kv", "000"); ASSERT(KV.Open(store, "locked/a.kv") = KV.Denied);
+  ASSERT(KV.OpenOrCreate(store, "locked/a.kv") = KV.Denied);
+  Mode("locked/a.kv", "600"); ASSERT(KV.Open(store, "locked/a.kv") = KV.Ok);
+  ASSERT((KV.Get(store, "k", value) = KV.Ok) & (value = "v")); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(Files("locked") = 1)
+END Locked;
+
+(* A commit replaces a symbolic link with a file, and leaves the link's target. *)
+PROCEDURE Linked;
+VAR store: KV.Store; before: BYTES;
+BEGIN
+  ASSERT(KV.Create(store, "target.kv") = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  before := Read("target.kv"); Shell("exec /bin/ln -s $0 $1", "target.kv", "link.kv");
+  ASSERT(KV.Create(store, "link.kv") = KV.Exists); ASSERT(KV.Open(store, "link.kv") = KV.Ok);
+  ASSERT(KV.Put(store, "k", "v") = KV.Ok); ASSERT(KV.Commit(store) = KV.Ok);
+  ASSERT(Read("target.kv") = before); ASSERT(Read("link.kv") # before); ASSERT(KV.Close(store) = KV.Ok);
+  Shell("exec /bin/ln -s $0 $1", "nowhere", "dangling.kv");
+  ASSERT(KV.OpenOrCreate(store, "dangling.kv") = KV.NotFound);
+  ASSERT(KV.Open(store, "/dev/null") = KV.NotAStore)
+END Linked;
+
+(* Runs in a child that may write at most 16 KiB to a file. *)
+PROCEDURE Squeezed;
+VAR store: KV.Store; value, long: STRING; before: BYTES;
+BEGIN
+  ASSERT(KV.Open(store, "small/a.kv") = KV.Ok); before := Read("small/a.kv");
+  ASSERT(Text.Repeat("0123456789", 4000, long)); ASSERT(KV.Put(store, "long", long) = KV.Ok);
+  ASSERT(KV.Put(store, "k", "new") = KV.Ok);
+  ASSERT(KV.Commit(store) = KV.TooLarge);
+  ASSERT(KV.Changed(store)); ASSERT(Read("small/a.kv") = before); ASSERT(Files("small") = 1);
+  ASSERT(KV.Delete(store, "long") = KV.Ok); ASSERT(KV.Commit(store) = KV.Ok);
+  ASSERT((KV.Get(store, "k", value) = KV.Ok) & (value = "new")); ASSERT(KV.Close(store) = KV.Ok)
+END Squeezed;
+
+(* Runs in a child until it is killed: every commit gives all entries one value. *)
+PROCEDURE Forever;
+VAR store: KV.Store; i, round: INTEGER;
+BEGIN
+  ASSERT(KV.OpenOrCreate(store, "killed/a.kv") = KV.Ok);
+  WHILE KV.Count(store) >= 0 DO
+    FOR i := 1 TO Entries DO ASSERT(KV.Put(store, Text.FromInt(i), Text.FromInt(round)) = KV.Ok) END;
+    ASSERT(KV.Commit(store) = KV.Ok); INC(round)
+  END
+END Forever;
+
+PROCEDURE Killed(program: STRING);
+VAR child: P.Child; outcome: P.Outcome; args: ARRAY 1 OF STRING; store: KV.Store;
+    cursor: KV.Cursor; key, value, first: STRING; i, n, why, status, seen: INTEGER;
+BEGIN
+  ASSERT(D.Create("killed", why) = IO.Ok); args[0] := "forever";
+  FOR i := 1 TO Writers DO
+    ASSERT(P.Start(child, program, args, 1) = P.Ok);
+    ASSERT(P.Wait(child, 20 + 7 * i, outcome) = P.Pending);
+    ASSERT(P.Kill(child) = P.Ok); ASSERT(P.Wait(child, 20000, outcome) = P.Ok);
+    ASSERT(P.Kind(outcome) = P.Signalled);
+    status := KV.Open(store, "killed/a.kv");
+    (* The child may have been killed before it made the file. *)
+    IF status # KV.NotFound THEN
+      ASSERT(status = KV.Ok); n := 0; KV.Scan(store, "", cursor);
+      WHILE KV.Next(cursor, key, value) = KV.Ok DO
+        IF n = 0 THEN first := value END; ASSERT(value = first); INC(n)
+      END;
+      ASSERT((n = 0) OR (n = Entries)); IF n > 0 THEN INC(seen) END;
+      ASSERT(KV.Close(store) = KV.Ok)
+    END
+  END;
+  ASSERT(seen > 0)
+END Killed;
+
+(* Runs in a child, since opening a pipe can wait for ever. *)
+PROCEDURE Pipe;
+VAR store: KV.Store; why: INTEGER;
+BEGIN
+  Shell("exec /usr/bin/mkfifo $0", "pipe.kv", "");
+  ASSERT(KV.Open(store, "pipe.kv") = KV.NotAStore); ASSERT(KV.OpenOrCreate(store, "pipe.kv") = KV.NotAStore);
+  ASSERT(KV.Create(store, "pipe.kv") = KV.Exists); ASSERT(F.Remove("pipe.kv", why) = IO.Ok);
+  (* A pipe takes the place of an open store. *)
+  ASSERT(KV.Create(store, "pipe.kv") = KV.Ok); ASSERT(F.Remove("pipe.kv", why) = IO.Ok);
+  Shell("exec /usr/bin/mkfifo $0", "pipe.kv", ""); ASSERT(KV.Commit(store) = KV.Conflict);
+  ASSERT(KV.Put(store, "k", "v") = KV.Ok); ASSERT(KV.Commit(store) = KV.Conflict); KV.Discard(store)
+END Pipe;
+
+PROCEDURE NoWaiting(program: STRING);
+VAR child: P.Child; outcome: P.Outcome; args: ARRAY 1 OF STRING; status: INTEGER;
+BEGIN
+  args[0] := "pipe"; ASSERT(P.Start(child, program, args, 1) = P.Ok);
+  status := P.Wait(child, 10000, outcome);
+  IF status = P.Pending THEN ASSERT(P.Kill(child) = P.Ok); ASSERT(P.Wait(child, 20000, outcome) = P.Ok) END;
+  ASSERT(status = P.Ok);   (* it did not wait *)
+  ASSERT(P.Succeeded(outcome))
+END NoWaiting;
+
+PROCEDURE main(): INTEGER;
+VAR role, program: STRING; store: KV.Store; why: INTEGER;
+BEGIN
+  ASSERT(Process.ProgramName(program) = Process.Ok);
+  IF Process.ArgumentCount() = 1 THEN
+    ASSERT(Process.Argument(0, role) = Process.Ok);
+    IF role = "forever" THEN Forever ELSIF role = "pipe" THEN Pipe ELSE Squeezed END
+  ELSE
+    Locked; Linked; NoWaiting(program);
+    ASSERT(D.Create("small", why) = IO.Ok);
+    ASSERT(KV.Create(store, "small/a.kv") = KV.Ok); ASSERT(KV.Put(store, "k", "old") = KV.Ok);
+    ASSERT(KV.Commit(store) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+    (* 32 blocks of 512 bytes. With the signal ignored the write fails instead. *)
+    Shell("trap '' XFSZ; ulimit -f 32; exec $0 $1", program, "squeezed");
+    Killed(program)
+  END;
+  RETURN 0
+END main;
+END Main.

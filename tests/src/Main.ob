@@ -1,0 +1,9 @@
+MODULE Main;
+IMPORT Api, Format, Growth, Replay;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Api.Run; Format.Run; Replay.Run; Growth.Run;
+  RETURN 0
+END main;
+END Main.

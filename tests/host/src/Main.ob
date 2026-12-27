@@ -1,0 +1,116 @@
+MODULE Main;
+(* Commits against a scripted Host.Files, for failures a healthy disk cannot be
+   made to give. Its Host.Files is in tests/host/provider. *)
+IMPORT KV, Disk;
+
+VAR store: KV.Store; before: BYTES;
+
+PROCEDURE Is(key, want: STRING);
+VAR value: STRING;
+BEGIN ASSERT((KV.Get(store, key, value) = KV.Ok) & (value = want))
+END Is;
+
+(* A committed store with one pending change. *)
+PROCEDURE Begin;
+BEGIN
+  ASSERT(KV.Create(store, "a.kv") = KV.Ok);
+  ASSERT(KV.Put(store, "k", "old") = KV.Ok); ASSERT(KV.Commit(store) = KV.Ok);
+  before := Disk.Get("a.kv");
+  ASSERT(KV.Put(store, "k", "new") = KV.Ok); ASSERT(KV.Put(store, "more", "") = KV.Ok)
+END Begin;
+
+PROCEDURE Finish(want: STRING);
+BEGIN
+  ASSERT(KV.Close(store) = KV.Ok); ASSERT(Disk.Count() = 1);
+  ASSERT(KV.Open(store, "a.kv") = KV.Ok); Is("k", want); ASSERT(KV.Close(store) = KV.Ok);
+  Disk.Drop("a.kv")
+END Finish;
+
+(* The commit is refused, the file and the changes stay, and a retry works. *)
+PROCEDURE Refused(op, skip, why, want: INTEGER);
+BEGIN
+  Begin; Disk.Fail(op, skip, why);
+  ASSERT(KV.Commit(store) = want);
+  ASSERT(Disk.Get("a.kv") = before); ASSERT(Disk.Count() = 1);
+  ASSERT(KV.Changed(store)); Is("k", "new"); ASSERT(KV.Close(store) = KV.Unsaved);
+  ASSERT(KV.Commit(store) = KV.Ok); ASSERT(~KV.Changed(store));
+  Finish("new")
+END Refused;
+
+PROCEDURE Refusals;
+VAR i: INTEGER;
+BEGIN
+  (* 28 + 12 + 12 bytes in steps of 7 take 8 writes. *)
+  FOR i := 0 TO 7 DO Refused(Disk.Write, i, 11, KV.NoSpace); Refused(Disk.Write, i, 13, KV.Failed) END;
+  Refused(Disk.Shut, 1, 13, KV.Failed);     (* the staged file, after the check's file *)
+  Refused(Disk.Install, 0, 5, KV.Denied); Refused(Disk.Install, 0, 13, KV.Failed);
+  Refused(Disk.Install, 0, 6, KV.Conflict); (* a directory took the name *)
+  Refused(Disk.Install, 0, 12, KV.Unsupported);
+  Refused(Disk.Flush, 0, 13, KV.Failed); Refused(Disk.Flush, 0, 11, KV.NoSpace);
+  Refused(Disk.Flush, 0, 12, KV.Unsupported);
+  Refused(Disk.Open, 0, 5, KV.Denied); Refused(Disk.Read, 0, 13, KV.Failed);
+  Refused(Disk.Read, 1, 13, KV.Failed)
+END Refusals;
+
+(* The commit may have landed, but is not known to last. The changes stay. *)
+PROCEDURE Unsure(lands: BOOLEAN);
+BEGIN
+  ASSERT(KV.Commit(store) = KV.Uncertain);
+  ASSERT((Disk.Get("a.kv") # before) = lands); ASSERT(Disk.Count() = 1);
+  ASSERT(KV.Changed(store)); Is("k", "new"); ASSERT(KV.Close(store) = KV.Unsaved)
+END Unsure;
+
+PROCEDURE Uncertain;
+BEGIN
+  (* The rename is done and the flush of the folder fails. The next commit does
+     not trust the file that is there: it writes a new one, which can fail too. *)
+  Begin; Disk.Fail(Disk.Folder, 0, 13); Unsure(TRUE);
+  Disk.Fail(Disk.Install, 0, 5); ASSERT(KV.Commit(store) = KV.Denied); ASSERT(KV.Changed(store));
+  Disk.Fail(Disk.Folder, 0, 13); Unsure(TRUE);
+  ASSERT(KV.Commit(store) = KV.Ok); ASSERT(~KV.Changed(store)); Finish("new");
+
+  (* The system cannot say whether the rename happened. *)
+  Begin; Disk.Ambiguous(FALSE); Unsure(FALSE); ASSERT(KV.Commit(store) = KV.Ok); Finish("new");
+  Begin; Disk.Ambiguous(TRUE); Unsure(TRUE);
+  (* Our own file is no conflict, even with further changes. *)
+  ASSERT(KV.Put(store, "k", "newer") = KV.Ok); ASSERT(KV.Commit(store) = KV.Ok); Finish("newer");
+
+  (* Rollback returns to the last sure commit, and Commit puts the file back. *)
+  Begin; Disk.Fail(Disk.Folder, 0, 13); Unsure(TRUE); ASSERT(KV.Rollback(store) = KV.Ok);
+  Is("k", "old"); ASSERT(KV.Changed(store)); ASSERT(KV.Commit(store) = KV.Ok);
+  ASSERT(Disk.Get("a.kv") = before); Finish("old");
+
+  (* Someone else's file still is a conflict. *)
+  Begin; Disk.Ambiguous(FALSE); Unsure(FALSE);
+  Disk.Put("a.kv", before + before); ASSERT(KV.Commit(store) = KV.Conflict);
+  ASSERT(Disk.Get("a.kv") = before + before); KV.Discard(store); Disk.Drop("a.kv")
+END Uncertain;
+
+(* The empty file is there, whole, but its flush failed. *)
+PROCEDURE Unflushed(op, skip, why: INTEGER);
+BEGIN
+  Disk.Fail(op, skip, why); ASSERT(KV.Create(store, "a.kv") = KV.Uncertain);
+  ASSERT(KV.Commit(store) = KV.Closed); ASSERT(Disk.Count() = 1); ASSERT(LEN(Disk.Get("a.kv")) = 28);
+  ASSERT(KV.Create(store, "a.kv") = KV.Exists); ASSERT(KV.OpenOrCreate(store, "a.kv") = KV.Ok); ASSERT(KV.Close(store) = KV.Ok); Disk.Drop("a.kv")
+END Unflushed;
+
+(* A Create that fails leaves nothing behind. *)
+PROCEDURE Creating;
+BEGIN
+  Disk.Fail(Disk.Write, 2, 11); ASSERT(KV.Create(store, "a.kv") = KV.NoSpace); ASSERT(Disk.Count() = 0);
+  Disk.Fail(Disk.Shut, 0, 13); ASSERT(KV.Create(store, "a.kv") = KV.Failed); ASSERT(Disk.Count() = 0);
+  Disk.Fail(Disk.Move, 0, 12); ASSERT(KV.Create(store, "a.kv") = KV.Unsupported); ASSERT(Disk.Count() = 0);
+  Disk.Fail(Disk.Flush, 0, 12); ASSERT(KV.Create(store, "a.kv") = KV.Unsupported); ASSERT(Disk.Count() = 0);
+  Unflushed(Disk.Folder, 0, 13); Unflushed(Disk.Flush, 1, 13); Unflushed(Disk.Install, 0, 13);
+  (* Another program makes the file at the last moment. *)
+  Begin; KV.Discard(store);
+  ASSERT(KV.Create(store, "a.kv") = KV.Exists); ASSERT(Disk.Get("a.kv") = before); ASSERT(Disk.Count() = 1);
+  Disk.Fail(Disk.Open, 0, 3); ASSERT(KV.OpenOrCreate(store, "a.kv") = KV.Ok); Is("k", "old"); Finish("old")
+END Creating;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Refusals; Uncertain; Creating;
+  RETURN 0
+END main;
+END Main.

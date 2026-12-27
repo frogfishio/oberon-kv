@@ -1,0 +1,288 @@
+MODULE KV;
+IMPORT Math;
+
+(* The entries in memory. runs[0] is the last commit, as its file holds it. The changes since then are in the runs above, the newest on
+   top. Every run is in strict key order, and Rollback only forgets the upper ones.
+
+   An upper run says two things. For each of its keys: here is a value, or "look below" (Below). And for the gap before, between and
+   behind its keys: look below, or nothing is left here (shut). A deleted key is never kept. Instead, Delete shuts the whole gap between
+   the live neighbours of the key. So wherever something was deleted, one gap reaches from one live entry to the next, however many
+   there were, and Near needs one search in each run. A key marked Below is always live in the runs under it, and at least one of the two
+   gaps beside it is shut, also after a merge. So a merge keeps every such mark, until it reaches the last commit, where the entry is.
+
+   A run takes at least twice the bytes of the one above it; otherwise the two are merged. That makes few runs, and few copies of an
+   entry. An entry is no record of its own, since many records with texts make the default heap of Oberon 1.2.0 slow. *)
+
+CONST
+  Shut = 80000000H;      (* added to the length of a value: the gap behind this key is shut *)   (* LIMITS.md#marks-in-a-length *)
+  Below = 7FFFFFFFH;     (* instead of the length of a value: the runs below have it *)   (* LIMITS.md#marks-in-a-length *)
+
+PROCEDURE PlaceAt(run: Run; i: INTEGER): INTEGER;
+RETURN NumberAt(run.places, 4 * i)
+END PlaceAt;
+
+PROCEDURE KeyAt(run: Run; i: INTEGER): BYTES;
+VAR at: INTEGER;
+BEGIN at := PlaceAt(run, i)
+RETURN Piece(run.data, at + 8, NumberAt(run.data, at))
+END KeyAt;
+
+PROCEDURE ValueLength(run: Run; i: INTEGER): INTEGER;
+RETURN NumberAt(run.data, PlaceAt(run, i) + 4) MOD Shut
+END ValueLength;
+
+PROCEDURE IsLive(run: Run; i: INTEGER): BOOLEAN;
+RETURN ValueLength(run, i) # Below
+END IsLive;
+
+(* Whether the gap behind entry i is shut, or for -1 the gap before the first one. *)
+PROCEDURE IsShut(run: Run; i: INTEGER): BOOLEAN;
+VAR shut: BOOLEAN;
+BEGIN IF i < 0 THEN shut := run.shut ELSE shut := NumberAt(run.data, PlaceAt(run, i) + 4) >= Shut END
+RETURN shut
+END IsShut;
+
+PROCEDURE ValueAt(run: Run; i: INTEGER): BYTES;
+VAR at: INTEGER;
+BEGIN at := PlaceAt(run, i)
+RETURN Piece(run.data, at + 8 + NumberAt(run.data, at), ValueLength(run, i))
+END ValueAt;
+
+PROCEDURE EndOf(run: Run; i: INTEGER): INTEGER;
+VAR at, value: INTEGER;
+BEGIN
+  at := PlaceAt(run, i); value := ValueLength(run, i); IF value = Below THEN value := 0 END
+RETURN at + RecordSize(NumberAt(run.data, at), value)
+END EndOf;
+
+(* Below 0 if the key of entry i comes before key, 0 if it is the same, above 0 if it comes behind. *)
+PROCEDURE Order(run: Run; i: INTEGER; key: BYTES): INTEGER;
+VAR at, own, most, k, order: INTEGER;
+BEGIN
+  at := PlaceAt(run, i); own := NumberAt(run.data, at); most := Math.Min(own, LEN(key)); INC(at, 8);
+  k := 0; order := 0;
+  WHILE (order = 0) & (k < most) DO order := run.data[at + k] - key[k]; INC(k) END;
+  IF order = 0 THEN order := own - LEN(key) END
+RETURN order
+END Order;
+
+(* The first entry from i on whose key is key or comes behind it, or count. The steps get longer, so that a near one is found soon. *)
+PROCEDURE Seek(run: Run; key: BYTES; i: INTEGER): INTEGER;
+VAR low, high, middle, step: INTEGER;
+BEGIN
+  low := i; high := i; step := 1;
+  WHILE (high < run.count) & (Order(run, high, key) < 0) DO low := high + 1; INC(high, step); step := 2 * step END;
+  IF high > run.count THEN high := run.count END;
+  WHILE low < high DO
+    middle := (low + high) DIV 2;
+    IF Order(run, middle, key) < 0 THEN low := middle + 1 ELSE high := middle END
+  END
+RETURN low
+END Seek;
+
+(* Whether a run has key. i is its place, or that of the first entry behind it. *)
+PROCEDURE Locate(run: Run; key: BYTES; VAR i: INTEGER): BOOLEAN;
+VAR low, high, middle, order: INTEGER; found: BOOLEAN;
+BEGIN
+  low := 0; high := run.count; found := FALSE;
+  WHILE ~found & (low < high) DO
+    middle := (low + high) DIV 2; order := Order(run, middle, key);
+    IF order = 0 THEN found := TRUE; low := middle ELSIF order < 0 THEN low := middle + 1 ELSE high := middle END
+  END;
+  i := low
+RETURN found
+END Locate;
+
+(* The entry that counts for key, in the runs from `from` down. FALSE if there is none. *)
+PROCEDURE Lookup(s: Handle; key: BYTES; from: INTEGER; VAR level, i: INTEGER): BOOLEAN;
+VAR here, known: BOOLEAN;
+BEGIN
+  level := from + 1; here := FALSE;
+  REPEAT
+    DEC(level); here := Locate(s.runs[level], key, i);
+    IF here THEN known := IsLive(s.runs[level], i) ELSE known := IsShut(s.runs[level], i - 1) END
+  UNTIL known OR (level = 0)
+RETURN here
+END Lookup;
+
+(* The live entry nearest to key: behind it if up, otherwise before it, or at key itself if at. edge is the end of what upper runs shut. *)
+PROCEDURE Near(s: Handle; key: BYTES; at, up: BOOLEAN; VAR level, i: INTEGER): BOOLEAN;
+VAR edge, next, best: BYTES; k, j: INTEGER; here, shut, found: BOOLEAN;
+BEGIN
+  edge := key; k := s.top; found := FALSE;
+  WHILE k >= 0 DO
+    here := Locate(s.runs[k], edge, j); shut := FALSE;
+    IF ~here OR ~at THEN
+      IF up & here THEN INC(j) END;
+      shut := IsShut(s.runs[k], j - 1);
+      IF ~up THEN DEC(j) END
+    END;
+    IF (j >= 0) & (j < s.runs[k].count) THEN
+      next := KeyAt(s.runs[k], j);
+      IF ~found OR up & (next < best) OR ~up & (next > best) THEN found := TRUE; best := next; level := k; i := j END;
+      IF shut THEN edge := next; at := TRUE END; DEC(k)
+    ELSIF shut THEN k := -1
+    ELSE DEC(k)
+    END
+  END;
+  IF found & ~IsLive(s.runs[level], i) THEN ASSERT(Lookup(s, best, level - 1, level, i)) END
+RETURN found
+END Near;
+
+PROCEDURE HasPrefix(key, prefix: BYTES): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  IF LEN(prefix) <= LEN(key) THEN
+    WHILE (i < LEN(prefix)) & (key[i] = prefix[i]) DO INC(i) END
+  END
+RETURN i = LEN(prefix)
+END HasPrefix;
+
+(* Add the entries from first to before last, which lie side by side. *)
+PROCEDURE CopyEntries(VAR out: Making; run: Run; first, last: INTEGER);
+VAR from, move, i: INTEGER;
+BEGIN
+  IF first < last THEN
+    from := PlaceAt(run, first); move := out.size - from;
+    FOR i := first TO last - 1 DO AppendNumber(out.places, PlaceAt(run, i) + move) END;
+    i := EndOf(run, last - 1) - from; Append(out.data, run.data, from, i);
+    INC(out.size, i); INC(out.count, last - first)
+  END
+END CopyEntries;
+
+(* Add entry i alone, and say whether the gap behind it is shut. *)
+PROCEDURE CopyEntry(VAR out: Making; run: Run; i: INTEGER; shut: BOOLEAN);
+VAR at, key, length: INTEGER;
+BEGIN
+  at := PlaceAt(run, i); key := NumberAt(run.data, at); length := ValueLength(run, i);
+  AppendNumber(out.places, out.size); AppendNumber(out.data, key); AppendNumber(out.data, length + Shut * ORD(shut));
+  IF length = Below THEN length := 0 END;
+  Append(out.data, run.data, at + 8, key + length); INC(out.size, RecordSize(key, length)); INC(out.count)
+END CopyEntry;
+
+(* Both runs in one. If last, older is the last commit: then only values are left, and nothing below to shut. *)
+PROCEDURE Merge(older, newer: Run; last: BOOLEAN; VAR out: Making);
+VAR i, j, next: INTEGER; key: BYTES; here, hidden, behind: BOOLEAN;
+BEGIN
+  i := 0; hidden := newer.shut; out.shut := ~last & (older.shut OR newer.shut);   (* hidden: newer shuts the gap that we are in *)
+  FOR j := 0 TO newer.count - 1 DO
+    key := KeyAt(newer, j); next := Seek(older, key, i);
+    IF ~hidden THEN CopyEntries(out, older, i, next) END;
+    i := next; hidden := IsShut(newer, j); here := (i < older.count) & (Order(older, i, key) = 0);
+    behind := ~last & (hidden OR IsShut(older, i - ORD(~here)));
+    IF IsLive(newer, j) THEN CopyEntry(out, newer, j, behind)
+    ELSIF here & IsLive(older, i) THEN CopyEntry(out, older, i, behind)
+    ELSE CopyEntry(out, newer, j, behind)   (* a live entry below, at the edge of a shut gap *)
+    END;
+    IF here THEN INC(i) END
+  END;
+  IF ~hidden THEN CopyEntries(out, older, i, older.count) END
+END Merge;
+
+PROCEDURE Forget(s: Handle; level: INTEGER);
+VAR none: Run;
+BEGIN WHILE s.top > level DO s.runs[s.top] := none; DEC(s.top) END
+END Forget;
+
+(* The two upper runs become one. *)
+PROCEDURE Join(s: Handle);
+VAR out: Making; run: Run;
+BEGIN
+  Merge(s.runs[s.top - 1], s.runs[s.top], FALSE, out); Finish(out, run);
+  Forget(s, s.top - 1); s.runs[s.top] := run
+END Join;
+
+PROCEDURE Push(s: Handle; VAR out: Making);
+VAR run: Run;
+BEGIN
+  Finish(out, run); INC(s.top); s.runs[s.top] := run;
+  WHILE (s.top > 1) & (LEN(s.runs[s.top - 1].data) < 2 * LEN(s.runs[s.top].data)) DO Join(s) END   (* LIMITS.md#levels-of-changes *)
+END Push;
+
+PROCEDURE PushValue(s: Handle; key, value: BYTES);
+VAR out: Making;
+BEGIN
+  AppendNumber(out.places, 0); AppendNumber(out.data, LEN(key)); AppendNumber(out.data, LEN(value));
+  Append(out.data, key, 0, LEN(key)); Append(out.data, value, 0, LEN(value)); out.count := 1; Push(s, out)
+END PushValue;
+
+(* Shut the gap around key, from the live entry before it to the one behind it. *)
+PROCEDURE PushGap(s: Handle; key: BYTES);
+VAR out: Making; level, i: INTEGER;
+
+  PROCEDURE Mark(key: BYTES; length: INTEGER);
+  BEGIN
+    AppendNumber(out.places, out.size); AppendNumber(out.data, LEN(key)); AppendNumber(out.data, length);
+    Append(out.data, key, 0, LEN(key)); INC(out.size, RecordSize(LEN(key), 0)); INC(out.count)
+  END Mark;
+
+BEGIN
+  IF Near(s, key, FALSE, FALSE, level, i) THEN Mark(KeyAt(s.runs[level], i), Below + Shut) ELSE out.shut := TRUE END;
+  IF Near(s, key, FALSE, TRUE, level, i) THEN Mark(KeyAt(s.runs[level], i), Below) END;
+  Push(s, out)
+END PushGap;
+
+(* The place of key in the last commit, or -1. *)
+PROCEDURE PlaceOf(base: Run; key: BYTES): INTEGER;
+VAR i: INTEGER;
+BEGIN IF ~Locate(base, key, i) THEN i := -1 END
+RETURN i
+END PlaceOf;
+
+(* Whether the last commit has another entry for key than this one. *)
+PROCEDURE Differs(base: Run; i: INTEGER; live: BOOLEAN; value: BYTES): BOOLEAN;
+RETURN (live # (i >= 0)) OR live & ((ValueLength(base, i) # LEN(value)) OR (ValueAt(base, i) # value))
+END Differs;
+
+(* The one way an entry changes, so the counters always match the runs. level and i are from Lookup. *)
+PROCEDURE Change(s: Handle; key, value: BYTES; was, live: BOOLEAN; level, i: INTEGER);
+VAR old: BYTES; base: INTEGER;
+BEGIN
+  IF was THEN old := ValueAt(s.runs[level], i); DEC(s.count); DEC(s.bytes, RecordSize(LEN(key), LEN(old))) END;
+  IF live THEN INC(s.count); INC(s.bytes, RecordSize(LEN(key), LEN(value))) END;
+  IF (was # live) OR (old # value) THEN
+    base := PlaceOf(s.runs[0], key);
+    IF Differs(s.runs[0], base, was, old) THEN DEC(s.changes) END;
+    IF Differs(s.runs[0], base, live, value) THEN INC(s.changes) END;
+    IF s.changes = 0 THEN Forget(s, 0) ELSIF live THEN PushValue(s, key, value) ELSE PushGap(s, key) END
+  END
+END Change;
+
+(* Every limit is checked before anything is allocated or changed. *)
+PROCEDURE Assign(s: Handle; key, value: BYTES): INTEGER;
+VAR count, bytes, status, level, i: INTEGER; was: BOOLEAN;
+BEGIN
+  was := Lookup(s, key, s.top, level, i); count := s.count; bytes := s.bytes;
+  IF was THEN DEC(count); DEC(bytes, RecordSize(LEN(key), ValueLength(s.runs[level], i))) END;
+  IF (LEN(key) > s.limits.maxKeyBytes) OR (LEN(value) > s.limits.maxValueBytes)
+     OR (count >= s.limits.maxEntries)
+     OR (RecordSize(LEN(key), LEN(value)) > s.limits.maxFileBytes - bytes) THEN status := TooLarge
+  ELSE status := Ok; Change(s, key, value, was, TRUE, level, i)
+  END
+RETURN status
+END Assign;
+
+PROCEDURE Erase(s: Handle; key: BYTES): INTEGER;
+VAR none: BYTES; status, level, i: INTEGER;
+BEGIN
+  IF ~Lookup(s, key, s.top, level, i) THEN status := NotFound
+  ELSE status := Ok; Change(s, key, none, TRUE, FALSE, level, i)
+  END
+RETURN status
+END Erase;
+
+(* After an uncertain commit the file may differ from the last known commit,
+   so the store stays dirty and the next Commit writes it again. *)
+PROCEDURE Revert(s: Handle);
+BEGIN
+  Forget(s, 0); s.changes := 0; s.count := s.runs[0].count; s.bytes := LEN(s.runs[0].data)
+END Revert;
+
+(* next is now the content of the file and what the store holds. *)
+PROCEDURE Settle(s: Handle; next: Run);
+VAR none: BYTES;
+BEGIN
+  Forget(s, 0); s.runs[0] := next; s.changes := 0; s.uncertain := FALSE; s.disk := next.data; s.attempt := none
+END Settle;
+END KV.

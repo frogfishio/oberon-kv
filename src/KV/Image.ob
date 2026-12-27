@@ -1,0 +1,166 @@
+MODULE KV;
+IMPORT Binary, CRC := Hash.CRC32, M := Bytes.Managed, Bytes, Math;
+
+(* The file format, described byte by byte in FORMAT.md. *)
+
+CONST
+  Version = 1; HeaderSize = 28; HeaderSum = 24; MagicSize = 8; Smallest = 9;   (* LIMITS.md#fixed-by-the-format *)
+  Magic = "OBERONKV"::bytes;
+
+TYPE
+  (* Bytes gathered in blocks, with their checksum if summed. *)
+  Sink = RECORD
+    block: ARRAY 4096 OF BYTE; used: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+    summed: BOOLEAN; sum: CRC.State; data: BYTES
+  END;
+  (* A run that is being made. size is where the next entry will start. *)
+  Making = RECORD data, places: Sink; size, count: INTEGER; shut: BOOLEAN END;
+
+PROCEDURE RecordSize(key, value: INTEGER): INTEGER;
+RETURN 8 + key + value
+END RecordSize;
+
+(* Hand over the only reference, so that + can extend it in place. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, none: BYTES;
+BEGIN result := data; data := none
+RETURN result
+END Take;
+
+PROCEDURE Flush(VAR s: Sink);
+VAR piece: BYTES;
+BEGIN
+  IF s.used > 0 THEN
+    ASSERT(~s.summed OR CRC.Update(s.sum, s.block, 0, s.used)); ASSERT(M.Freeze(s.block, s.used, piece) = M.Ok);
+    s.data := Take(s.data) + piece; s.used := 0
+  END
+END Flush;
+
+PROCEDURE Append(VAR s: Sink; src: BYTES; start, count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  WHILE count > 0 DO
+    part.start := start; part.count := LEN(s.block) - s.used;
+    IF part.count > count THEN part.count := count END;
+    ASSERT(M.CopyFrom(src, part, s.block, s.used));
+    INC(s.used, part.count); INC(start, part.count); DEC(count, part.count);
+    IF s.used = LEN(s.block) THEN Flush(s) END
+  END
+END Append;
+
+PROCEDURE AppendNumber(VAR s: Sink; n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 24 TO 0 BY -8 DO
+    IF s.used = LEN(s.block) THEN Flush(s) END;
+    s.block[s.used] := ASR(n, i) MOD 256; INC(s.used)
+  END
+END AppendNumber;
+
+PROCEDURE Finish(VAR out: Making; VAR run: Run);
+BEGIN
+  Flush(out.data); Flush(out.places); run.data := Take(out.data.data); run.places := Take(out.places.data); run.count := out.count; run.shut := out.shut
+END Finish;
+
+(* The whole file for the live entries. The same entries give the same bytes. *)
+PROCEDURE Encode(s: Handle; VAR next: Run);
+VAR out: Making; head: ARRAY HeaderSize OF BYTE; pos, i, sum: INTEGER;
+BEGIN
+  WHILE s.top > 1 DO Join(s) END;
+  out.data.summed := TRUE; out.size := HeaderSize; Merge(s.runs[0], s.runs[1], TRUE, out); Finish(out, next);
+  FOR i := 0 TO MagicSize - 1 DO head[i] := Magic[i] END;
+  pos := MagicSize;
+  ASSERT(Binary.WriteU32BE(head, pos, Version) & Binary.WriteU32BE(head, pos, s.count)
+         & Binary.WriteU32BE(head, pos, LEN(next.data)) & Binary.WriteU32BE(head, pos, CRC.Value(out.data.sum)));
+  ASSERT(CRC.Checksum(head, 0, HeaderSum, sum) & Binary.WriteU32BE(head, pos, sum));
+  ASSERT((HeaderSize + LEN(next.data) = s.bytes) & (next.count = s.count)); next.data := BYTES(head) + next.data
+END Encode;
+
+PROCEDURE NumberAt(data: BYTES; at: INTEGER): INTEGER;
+RETURN ((data[at] * 256 + data[at + 1]) * 256 + data[at + 2]) * 256 + data[at + 3]
+END NumberAt;
+
+(* A piece of data as a value of its own. *)
+PROCEDURE LongPiece(data: BYTES; start, count: INTEGER): BYTES;
+VAR s: Sink;
+BEGIN Append(s, data, start, count); Flush(s)
+RETURN s.data
+END LongPiece;
+
+PROCEDURE Piece(data: BYTES; start, count: INTEGER): BYTES;
+VAR small: ARRAY 256 OF BYTE; part: Bytes.Range; piece: BYTES;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  IF count <= LEN(small) THEN
+    part.start := start; part.count := count;
+    ASSERT((M.CopyFrom(data, part, small, 0)) & (M.Freeze(small, count, piece) = M.Ok))
+  ELSE piece := LongPiece(data, start, count) END
+RETURN piece
+END Piece;
+
+PROCEDURE SumOf(data: BYTES; start, count: INTEGER): INTEGER;
+VAR block: ARRAY 4096 OF BYTE; sum: CRC.State; part: Bytes.Range;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  part.start := start;
+  WHILE count > 0 DO
+    part.count := Math.Min(count, LEN(block)); ASSERT(M.CopyFrom(data, part, block, 0) & CRC.Update(sum, block, 0, part.count));
+    INC(part.start, part.count); DEC(count, part.count)
+  END
+RETURN CRC.Value(sum)
+END SumOf;
+
+(* Check the header and the checksums. A file shorter than it says is Truncated;
+   any other fault in the bytes is Corrupt. *)
+PROCEDURE Check(data: BYTES; limits: Limits): INTEGER;
+VAR i, body, status: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < MagicSize) & (i < LEN(data)) & (data[i] = Magic[i]) DO INC(i) END;
+  IF (i < MagicSize) & (i < LEN(data)) THEN status := NotAStore
+  ELSIF LEN(data) < HeaderSize THEN status := Truncated
+  ELSE
+    IF SumOf(data, 0, HeaderSum) # NumberAt(data, HeaderSum) THEN status := Corrupt
+    ELSIF NumberAt(data, 8) # Version THEN status := Unsupported
+    ELSE
+      body := LEN(data) - HeaderSize;
+      IF body < NumberAt(data, 16) THEN status := Truncated
+      ELSIF body > NumberAt(data, 16) THEN status := Corrupt   (* LIMITS.md#fixed-by-the-format *)
+      ELSE
+        IF SumOf(data, HeaderSize, body) # NumberAt(data, 20) THEN status := Corrupt
+        ELSIF NumberAt(data, 12) > body DIV Smallest THEN status := Corrupt
+        ELSIF NumberAt(data, 12) > limits.maxEntries THEN status := TooLarge
+        ELSE status := Ok
+        END
+      END
+    END
+  END
+RETURN status
+END Check;
+
+(* Read the file into the empty s, or leave it empty. *)
+PROCEDURE Decode(s: Handle; data: BYTES): INTEGER;
+VAR places: Sink; run: Run; pos, key, value, room, count, status: INTEGER; before, now: BYTES;
+BEGIN
+  status := Check(data, s.limits);
+  IF status = Ok THEN
+    count := NumberAt(data, 12); pos := HeaderSize;
+    WHILE (run.count < count) & (status = Ok) DO
+      room := LEN(data) - pos - 8;
+      IF room >= 0 THEN key := NumberAt(data, pos); value := NumberAt(data, pos + 4) END;
+      IF (room < 0) OR (key = 0) OR (key > room) OR (value > room - key) THEN status := Corrupt
+      ELSIF (key > s.limits.maxKeyBytes) OR (value > s.limits.maxValueBytes) THEN status := TooLarge
+      ELSE
+        now := Piece(data, pos + 8, key);
+        IF now <= before THEN status := Corrupt
+        ELSE AppendNumber(places, pos); INC(pos, RecordSize(key, value)); INC(run.count); before := now
+        END
+      END
+    END;
+    IF (status = Ok) & (pos # LEN(data)) THEN status := Corrupt END;
+    IF status = Ok THEN
+      Flush(places); run.places := places.data; run.data := data;
+      s.runs[0] := run; s.count := count; s.bytes := LEN(data); s.disk := data
+    END
+  END
+RETURN status
+END Decode;
+END KV.

@@ -1,0 +1,284 @@
+MODULE Api;
+(* What each call promises, one behaviour at a time. *)
+IMPORT KV, Kit, Text, Random;
+
+PROCEDURE Opening;
+VAR store, other: KV.Store; value, long: STRING;
+BEGIN
+  ASSERT(KV.Open(store, "open.kv") = KV.NotFound); ASSERT(KV.Open(store, "open.kv") = KV.NotFound);  (* and it did not make one *)
+  ASSERT(KV.Create(store, "open.kv") = KV.Ok);
+  ASSERT(LEN(Kit.Read("open.kv")) = 28);
+  ASSERT((KV.Count(store) = 0) & ~KV.Changed(store));
+  ASSERT(KV.Open(store, "open.kv") = KV.Busy); ASSERT(KV.Create(store, "new.kv") = KV.Busy);
+  ASSERT(KV.OpenOrCreate(store, "new.kv") = KV.Busy);
+  ASSERT(KV.Put(store, "k", "v") = KV.Ok); ASSERT(KV.Commit(store) = KV.Ok);
+  ASSERT(KV.Create(other, "open.kv") = KV.Exists);
+  ASSERT(KV.OpenOrCreate(other, "open.kv") = KV.Ok);
+  ASSERT((KV.Get(other, "k", value) = KV.Ok) & (value = "v"));
+  ASSERT(KV.Close(other) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(KV.OpenOrCreate(store, "either.kv") = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(KV.Open(store, "either.kv") = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(KV.Open(store, "") = KV.InvalidPath); ASSERT(KV.Create(store, "") = KV.InvalidPath);
+  ASSERT(KV.Open(store, "a\0b") = KV.InvalidPath);
+  ASSERT(KV.Open(store, ".") = KV.NotAStore); ASSERT(KV.Create(store, ".") = KV.Exists);
+  ASSERT(KV.Create(store, "none/x.kv") = KV.NotFound);
+  ASSERT(KV.OpenOrCreate(store, "none/x.kv") = KV.NotFound);
+  Kit.Write("empty.kv", Text.Encode("")); ASSERT(KV.OpenOrCreate(store, "empty.kv") = KV.Truncated);
+  (* A name left behind by a crash does not get in the way, or get lost. *)
+  Kit.Write("left.kv.new0", Text.Encode("mine")); ASSERT(KV.Create(store, "left.kv") = KV.Ok);
+  ASSERT(Kit.Read("left.kv.new0") = Text.Encode("mine")); ASSERT(KV.Close(store) = KV.Ok);
+  (* The longest name that the README promises, and one that no file can have. *)
+  ASSERT(Text.Repeat("n", 249, long)); ASSERT(KV.Create(store, long) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok); Kit.Remove(long);
+  ASSERT(KV.Create(store, long + "1234567") = KV.InvalidPath)
+END Opening;
+
+PROCEDURE Closing;
+VAR store, copy: KV.Store; cursor: KV.Cursor; key, value: STRING;
+BEGIN
+  value := "same"; key := "same";
+  ASSERT(KV.Close(store) = KV.Closed); ASSERT(KV.Put(store, "k", "v") = KV.Closed);
+  ASSERT(KV.Get(store, "k", value) = KV.Closed); ASSERT(KV.Delete(store, "k") = KV.Closed);
+  ASSERT(KV.Commit(store) = KV.Closed); ASSERT(KV.Rollback(store) = KV.Closed);
+  ASSERT((KV.Count(store) = 0) & ~KV.Changed(store)); KV.Discard(store);
+  ASSERT(KV.Next(cursor, key, value) = KV.Closed);
+  ASSERT(KV.Create(store, "close.kv") = KV.Ok);
+  ASSERT(KV.Put(store, "k", "v") = KV.Ok);
+  ASSERT(KV.Close(store) = KV.Unsaved);
+  ASSERT((KV.Get(store, "k", value) = KV.Ok) & (value = "v"));
+  copy := store; KV.Scan(store, "", cursor);
+  KV.Discard(store);
+  ASSERT(KV.Open(store, "close.kv") = KV.Ok); ASSERT(KV.Count(store) = 0);
+  (* The copy names the store that was discarded, not the one opened since. *)
+  ASSERT(KV.Get(copy, "k", value) = KV.Closed); ASSERT(KV.Next(cursor, key, value) = KV.Closed);
+  KV.Discard(copy); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT((key = "same") & (value = "v"))
+END Closing;
+
+PROCEDURE Editing;
+VAR store: KV.Store; value: STRING; before: BYTES;
+BEGIN
+  value := "same";
+  ASSERT(KV.Create(store, "edit.kv") = KV.Ok);
+  ASSERT(KV.Put(store, "", "v") = KV.EmptyKey); ASSERT(KV.Get(store, "", value) = KV.EmptyKey);
+  ASSERT(KV.Delete(store, "") = KV.EmptyKey);
+  ASSERT(KV.Get(store, "a", value) = KV.NotFound); ASSERT(KV.Delete(store, "a") = KV.NotFound);
+  ASSERT(value = "same"); ASSERT(~KV.Changed(store));
+  ASSERT(KV.Put(store, "a", "1") = KV.Ok); ASSERT(KV.Put(store, "b", "") = KV.Ok);
+  ASSERT((KV.Get(store, "b", value) = KV.Ok) & (value = ""));
+  ASSERT(KV.Commit(store) = KV.Ok); before := Kit.Read("edit.kv");
+  ASSERT(KV.Put(store, "a", "2") = KV.Ok); ASSERT(KV.Delete(store, "b") = KV.Ok);
+  ASSERT(KV.Put(store, "c", "3") = KV.Ok);
+  ASSERT(KV.Get(store, "b", value) = KV.NotFound); ASSERT(KV.Count(store) = 2);
+  ASSERT(Kit.Read("edit.kv") = before);  (* nothing is written before Commit *)
+  ASSERT(KV.Rollback(store) = KV.Ok);
+  ASSERT((KV.Get(store, "a", value) = KV.Ok) & (value = "1")); ASSERT((KV.Get(store, "b", value) = KV.Ok) & (value = ""));
+  ASSERT(KV.Get(store, "c", value) = KV.NotFound); ASSERT(~KV.Changed(store));
+  (* A change that is taken back leaves nothing to commit. *)
+  ASSERT(KV.Put(store, "a", "2") = KV.Ok); ASSERT(KV.Changed(store));
+  ASSERT(KV.Put(store, "a", "1") = KV.Ok); ASSERT(~KV.Changed(store));
+  ASSERT(KV.Put(store, "c", "3") = KV.Ok); ASSERT(KV.Delete(store, "c") = KV.Ok);
+  ASSERT(KV.Close(store) = KV.Ok)
+END Editing;
+
+PROCEDURE Conflicts;
+VAR one, two: KV.Store; value: STRING; good: BYTES;
+BEGIN
+  ASSERT(KV.Create(one, "both.kv") = KV.Ok); ASSERT(KV.Open(two, "both.kv") = KV.Ok);
+  ASSERT(KV.Put(one, "k", "one") = KV.Ok); ASSERT(KV.Put(two, "k", "two") = KV.Ok);
+  ASSERT(KV.Commit(one) = KV.Ok); good := Kit.Read("both.kv");
+  ASSERT(KV.Commit(two) = KV.Conflict); ASSERT(Kit.Read("both.kv") = good);
+  ASSERT(KV.Changed(two)); ASSERT((KV.Get(two, "k", value) = KV.Ok) & (value = "two"));
+  ASSERT(KV.Close(two) = KV.Unsaved); KV.Discard(two);
+  (* The same length, one byte apart. *)
+  ASSERT(KV.Put(one, "k", "uno") = KV.Ok);
+  Kit.Write("both.kv", Kit.Damaged(good, LEN(good), LEN(good) - 1, 1));
+  ASSERT(KV.Commit(one) = KV.Conflict);  (* one byte in the value *)
+  Kit.Write("both.kv", good + Kit.One(0)); ASSERT(KV.Commit(one) = KV.Conflict);
+  Kit.Remove("both.kv"); ASSERT(KV.Commit(one) = KV.Conflict);
+  (* The old content back in place is no conflict. *)
+  Kit.Write("both.kv", good); ASSERT(KV.Commit(one) = KV.Ok);
+  (* The file is looked at without a change too. *)
+  good := Kit.Read("both.kv"); ASSERT(KV.Put(one, "k", "uno") = KV.Ok); ASSERT(~KV.Changed(one)); ASSERT(KV.Commit(one) = KV.Ok);
+  Kit.Remove("both.kv"); ASSERT(KV.Put(one, "k", "uno") = KV.Ok); ASSERT(KV.Commit(one) = KV.Conflict);
+  Kit.Write("both.kv", good + Kit.One(0)); ASSERT(KV.Commit(one) = KV.Conflict); Kit.Write("both.kv", good); ASSERT(KV.Commit(one) = KV.Ok);
+  ASSERT(KV.Close(one) = KV.Ok); ASSERT(KV.Open(one, "both.kv") = KV.Ok);
+  ASSERT((KV.Get(one, "k", value) = KV.Ok) & (value = "uno")); ASSERT(KV.Close(one) = KV.Ok)
+END Conflicts;
+
+PROCEDURE Scans;
+VAR store: KV.Store; cursor, saved: KV.Cursor; key, value, seen: STRING; n: INTEGER;
+BEGIN
+  ASSERT(KV.Create(store, "scan.kv") = KV.Ok);
+  ASSERT(KV.Put(store, "user.b", "2") = KV.Ok); ASSERT(KV.Put(store, "user.a", "1") = KV.Ok);
+  ASSERT(KV.Put(store, "user", "0") = KV.Ok); ASSERT(KV.Put(store, "user/", "9") = KV.Ok);
+  ASSERT(KV.Put(store, "user.", "p") = KV.Ok); ASSERT(KV.Put(store, "a", "x") = KV.Ok);
+  KV.Scan(store, "user.", cursor);
+  WHILE KV.Next(cursor, key, value) = KV.Ok DO seen := seen + key + "=" + value + " " END;
+  ASSERT(seen = "user.=p user.a=1 user.b=2 ");
+  KV.Scan(store, "user.", cursor); ASSERT((KV.Next(cursor, key, value) = KV.Ok) & (key = "user."));   (* a used cursor starts again *)
+  KV.Scan(store, "zz", cursor); ASSERT(KV.Next(cursor, key, value) = KV.End);
+  (* Delete each entry as it comes, and add one ahead of the scan. *)
+  KV.Scan(store, "", cursor); seen := "";
+  WHILE KV.Next(cursor, key, value) = KV.Ok DO
+    seen := seen + key + " "; ASSERT(KV.Delete(store, key) = KV.Ok);
+    IF key = "a" THEN ASSERT(KV.Put(store, "b", "") = KV.Ok) END;
+    INC(n)
+  END;
+  ASSERT((seen = "a b user user. user.a user.b user/ ") & (n = 7) & (KV.Count(store) = 0));
+  ASSERT(KV.Put(store, "1", "") = KV.Ok); ASSERT(KV.Put(store, "2", "") = KV.Ok);
+  KV.Scan(store, "", cursor); ASSERT(KV.Next(cursor, key, value) = KV.Ok); saved := cursor;
+  ASSERT((KV.Next(cursor, key, value) = KV.Ok) & (key = "2"));
+  ASSERT((KV.Next(saved, key, value) = KV.Ok) & (key = "2"));
+  KV.Discard(store)
+END Scans;
+
+PROCEDURE Of(n: INTEGER): STRING;
+VAR s: STRING;
+BEGIN ASSERT(Text.Repeat("x", n, s))
+RETURN s
+END Of;
+
+PROCEDURE Limits;
+VAR store: KV.Store; l, m: KV.Limits; value: STRING; good: BYTES;
+
+  PROCEDURE Bad(l: KV.Limits);
+  BEGIN ASSERT(KV.OpenWith(store, "limit.kv", KV.EitherWay, l) = KV.InvalidRange)
+  END Bad;
+
+  PROCEDURE Try(l: KV.Limits; want: INTEGER);
+  BEGIN
+    ASSERT(KV.OpenWith(store, "limit.kv", KV.MustExist, l) = want); KV.Discard(store);
+    ASSERT(Kit.Read("limit.kv") = good)
+  END Try;
+
+BEGIN
+  KV.Defaults(l);
+  ASSERT((l.maxEntries = 16384) & (l.maxKeyBytes = 1024) & (l.maxValueBytes = 1048576) & (l.maxFileBytes = 16777216));
+  m := l; m.maxEntries := -1; Bad(m); m := l; m.maxKeyBytes := 0; Bad(m);
+  m := l; m.maxValueBytes := -1; Bad(m); m := l; m.maxFileBytes := 27; Bad(m);
+  m := l; m.maxFileBytes := 2147483648; Bad(m); m := l; m.maxEntries := 2147483648; Bad(m);
+  m := l; m.maxKeyBytes := 2147483648; Bad(m); m := l; m.maxValueBytes := 2147483648; Bad(m);
+  ASSERT(KV.OpenWith(store, "limit.kv", 0, l) = KV.InvalidRange);
+  ASSERT(KV.OpenWith(store, "limit.kv", 4, l) = KV.InvalidRange);
+  ASSERT(KV.OpenWith(store, "limit.kv", KV.MustExist, l) = KV.NotFound);
+  m := l; m.maxEntries := 2; ASSERT(KV.OpenWith(store, "few.kv", KV.EitherWay, m) = KV.Ok);
+  ASSERT(KV.Put(store, "1", "") = KV.Ok); ASSERT(KV.Put(store, "2", "") = KV.Ok);
+  ASSERT(KV.Put(store, "3", "") = KV.TooLarge); ASSERT(KV.Put(store, "2", "again") = KV.Ok);
+  ASSERT(KV.Delete(store, "1") = KV.Ok); ASSERT(KV.Put(store, "3", "") = KV.Ok); KV.Discard(store);
+  m.maxEntries := 0; ASSERT(KV.OpenWith(store, "few.kv", KV.MustExist, m) = KV.Ok);
+  ASSERT(KV.Put(store, "1", "") = KV.TooLarge); ASSERT(KV.Close(store) = KV.Ok);
+  l.maxEntries := 2; l.maxKeyBytes := 4; l.maxValueBytes := 10; l.maxFileBytes := 28 + 12 + 18;
+  ASSERT(KV.OpenWith(store, "limit.kv", KV.MustBeNew, l) = KV.Ok);
+  ASSERT(KV.Put(store, "12345", "") = KV.TooLarge); ASSERT(KV.Put(store, "1", Of(11)) = KV.TooLarge);
+  ASSERT(~KV.Changed(store) & (KV.Count(store) = 0));
+  ASSERT(KV.Put(store, "1234", "") = KV.Ok);
+  ASSERT(KV.Put(store, "1", Of(10)) = KV.TooLarge);  (* one byte over the file *)
+  ASSERT(KV.Get(store, "1", value) = KV.NotFound);
+  ASSERT(KV.Put(store, "1", Of(9)) = KV.Ok);
+  ASSERT(KV.Put(store, "1", Of(10)) = KV.TooLarge);
+  ASSERT((KV.Get(store, "1", value) = KV.Ok) & (value = Of(9)));
+  ASSERT(KV.Put(store, "1", Of(8)) = KV.Ok); ASSERT(KV.Put(store, "1", Of(9)) = KV.Ok);
+  ASSERT(KV.Commit(store) = KV.Ok); good := Kit.Read("limit.kv"); ASSERT(LEN(good) = 58);
+  ASSERT(KV.Delete(store, "1") = KV.Ok); ASSERT(KV.Put(store, "2", "") = KV.Ok); KV.Discard(store);
+  Try(l, KV.Ok);
+  m := l; m.maxEntries := 1; Try(m, KV.TooLarge); m := l; m.maxKeyBytes := 3; Try(m, KV.TooLarge);
+  m := l; m.maxValueBytes := 9; Try(m, KV.Ok); m.maxValueBytes := 8; Try(m, KV.TooLarge);
+  m := l; m.maxFileBytes := 57; Try(m, KV.TooLarge)
+END Limits;
+
+(* Enough entries, in random and in rising order, to turn the tree every way,
+   and values longer than any block the library works in. *)
+PROCEDURE Many;
+CONST Size = 1500;
+VAR store: KV.Store; cursor: KV.Cursor; order: ARRAY Size OF INTEGER; random: Random.State;
+    i, n: INTEGER; key, value, long: STRING;
+BEGIN
+  FOR i := 0 TO Size - 1 DO order[i] := 10000 + i END;
+  Random.Seed(random, 7); Random.Shuffle(random, order);
+  ASSERT(KV.Create(store, "many.kv") = KV.Ok);
+  FOR i := 0 TO Size - 1 DO ASSERT(KV.Put(store, Text.FromInt(order[i]), Text.FromInt(i)) = KV.Ok) END;
+  FOR i := 0 TO Size - 1 DO ASSERT(KV.Put(store, Text.FromInt(20000 + i), "") = KV.Ok) END;
+  ASSERT(Text.Repeat("0123456789abcde", 1000, long) & (KV.Put(store, "long", long) = KV.Ok));
+  ASSERT(KV.Commit(store) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(KV.Open(store, "many.kv") = KV.Ok); ASSERT(KV.Count(store) = 2 * Size + 1);
+  FOR i := 0 TO Size - 1 DO
+    ASSERT((KV.Get(store, Text.FromInt(order[i]), value) = KV.Ok) & (value = Text.FromInt(i)))
+  END;
+  ASSERT((KV.Get(store, "long", value) = KV.Ok) & (value = long));
+  KV.Scan(store, "1", cursor);
+  WHILE KV.Next(cursor, key, value) = KV.Ok DO
+    ASSERT(key = Text.FromInt(10000 + n)); INC(n); ASSERT(KV.Delete(store, key) = KV.Ok)
+  END;
+  ASSERT((n = Size) & (KV.Count(store) = Size + 1));
+  (* New keys that come and go make the library clear them out several times. *)
+  FOR i := 0 TO 2 * Size DO
+    key := "t" + Text.FromInt(i); ASSERT((KV.Put(store, key, "") = KV.Ok) & (KV.Delete(store, key) = KV.Ok))
+  END;
+  ASSERT(KV.Rollback(store) = KV.Ok); ASSERT(KV.Count(store) = 2 * Size + 1);
+  ASSERT(KV.Close(store) = KV.Ok)
+END Many;
+
+(* Changes above a commit hide what lies below them, also after they were merged many times, and until they are taken back. *)
+PROCEDURE Layers;
+VAR store: KV.Store; cursor: KV.Cursor; key, value, last: STRING; i, round, seen: INTEGER;
+BEGIN
+  ASSERT(KV.Create(store, "layers.kv") = KV.Ok);
+  FOR i := 10 TO 19 DO ASSERT(KV.Put(store, "k" + Text.FromInt(i), "old") = KV.Ok) END; ASSERT(KV.Commit(store) = KV.Ok);
+  FOR round := 1 TO 3 DO
+    FOR i := 10 TO 40 DO
+      key := "x" + Text.FromInt(i); ASSERT((KV.Put(store, key, "") = KV.Ok) & (KV.Put(store, key, Text.FromInt(round)) = KV.Ok))
+    END;
+    ASSERT(KV.Delete(store, "k12") = KV.Ok); ASSERT(KV.Put(store, "k13", "new") = KV.Ok);
+    ASSERT(KV.Get(store, "k12", value) = KV.NotFound);                                 (* still deleted *)
+    ASSERT((KV.Get(store, "k13", value) = KV.Ok) & (value = "new")); ASSERT(KV.Count(store) = 40);
+    KV.Scan(store, "", cursor); seen := 0; last := "";
+    WHILE KV.Next(cursor, key, value) = KV.Ok DO ASSERT(last < key); last := key; INC(seen) END; ASSERT(seen = 40);
+    FOR i := 40 TO 10 BY -1 DO ASSERT(KV.Delete(store, "x" + Text.FromInt(i)) = KV.Ok) END;
+    ASSERT(KV.Changed(store)); ASSERT(KV.Count(store) = 9);
+    ASSERT(KV.Put(store, "k13", "old") = KV.Ok); ASSERT(KV.Put(store, "k12", "old") = KV.Ok);
+    ASSERT(~KV.Changed(store)); ASSERT(KV.Count(store) = 10)                            (* all taken back by hand *)
+  END;
+  ASSERT(KV.Delete(store, "k12") = KV.Ok); FOR i := 10 TO 40 DO ASSERT(KV.Put(store, "x" + Text.FromInt(i), "") = KV.Ok) END;
+  FOR i := 11 TO 40 DO ASSERT(KV.Delete(store, "x" + Text.FromInt(i)) = KV.Ok) END; ASSERT(KV.Commit(store) = KV.Ok);
+  ASSERT(KV.Close(store) = KV.Ok); ASSERT(KV.Open(store, "layers.kv") = KV.Ok); ASSERT(KV.Count(store) = 10);
+  ASSERT((KV.Get(store, "k12", value) = KV.NotFound) & (KV.Get(store, "x11", value) = KV.NotFound) & (KV.Get(store, "x10", value) = KV.Ok));
+  ASSERT(KV.Close(store) = KV.Ok)
+END Layers;
+
+(* What a deleted entry leaves: at the start, at the end, between others, beside each other, and with a new one put into the middle. *)
+PROCEDURE Gaps;
+VAR store: KV.Store;
+
+  PROCEDURE All(want: STRING);
+  VAR cursor: KV.Cursor; key, value, seen: STRING;
+  BEGIN
+    KV.Scan(store, "", cursor); WHILE KV.Next(cursor, key, value) = KV.Ok DO seen := seen + key END; ASSERT(seen = want) (* what is left *)
+  END All;
+
+  PROCEDURE Drop(key: STRING);
+  BEGIN ASSERT(KV.Delete(store, key) = KV.Ok)
+  END Drop;
+
+BEGIN
+  ASSERT(KV.Create(store, "gaps.kv") = KV.Ok); ASSERT((KV.Put(store, "a", "") = KV.Ok) & (KV.Put(store, "c", "") = KV.Ok));
+  ASSERT((KV.Put(store, "e", "") = KV.Ok) & (KV.Put(store, "g", "") = KV.Ok)); ASSERT(KV.Commit(store) = KV.Ok);
+  Drop("a"); All("ceg"); Drop("g"); All("ce"); Drop("e"); All("c"); ASSERT(KV.Put(store, "f", "") = KV.Ok); All("cf");
+  Drop("c"); All("f"); ASSERT(KV.Put(store, "b", "") = KV.Ok); All("bf"); Drop("f"); All("b"); Drop("b"); All("");
+  ASSERT(KV.Count(store) = 0); ASSERT(KV.Put(store, "e", "1") = KV.Ok); All("e"); ASSERT(KV.Commit(store) = KV.Ok); All("e");
+  ASSERT(KV.Close(store) = KV.Ok)
+END Gaps;
+
+PROCEDURE Words;
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := 0 TO 21 DO
+    ASSERT(KV.Describe(i) # KV.Describe(-1));
+    FOR j := 0 TO i - 1 DO ASSERT(KV.Describe(i) # KV.Describe(j)) END
+  END;
+  ASSERT(KV.Describe(22) = KV.Describe(-1))
+END Words;
+
+PROCEDURE Run*;
+BEGIN Layers; Gaps; Opening; Closing; Editing; Conflicts; Scans; Limits; Many; Words
+END Run;
+END Api.

@@ -1,0 +1,54 @@
+MODULE Kit;
+(* What the tests share: whole files, and bytes written as hex. *)
+IMPORT F := IO.Files, IO;
+
+PROCEDURE Digit(c: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF c >= 97 THEN n := c - 87 ELSE n := c - 48 END
+RETURN n
+END Digit;
+
+PROCEDURE One*(b: INTEGER): BYTES;
+VAR raw: ARRAY 1 OF BYTE;
+BEGIN raw[0] := b
+RETURN BYTES(raw)
+END One;
+
+PROCEDURE Hex*(s: STRING): BYTES;
+VAR i: INTEGER; data: BYTES;
+BEGIN
+  FOR i := 0 TO LEN(s) DIV 2 - 1 DO
+    data := data + One(Digit(ORD(s[2 * i])) * 16 + Digit(ORD(s[2 * i + 1])))
+  END
+RETURN data
+END Hex;
+
+(* The first count bytes of data, with the byte at flip changed by mask. *)
+PROCEDURE Damaged*(data: BYTES; count, flip, mask: INTEGER): BYTES;
+VAR i, b: INTEGER; result: BYTES;
+BEGIN
+  FOR i := 0 TO count - 1 DO
+    b := data[i];
+    IF i = flip THEN b := ORD(BITS(b) / BITS(mask)) END;
+    result := result + One(b)
+  END
+RETURN result
+END Damaged;
+
+PROCEDURE Write*(path: STRING; data: BYTES);
+VAR report: F.Report;
+BEGIN ASSERT(F.Replace(path, data, report) = IO.Ok)
+END Write;
+
+PROCEDURE Read*(path: STRING): BYTES;
+VAR report: F.Report; data: BYTES;
+BEGIN ASSERT(F.ReadAll(path, 100000000, data, report) = IO.Ok)
+RETURN data
+END Read;
+
+PROCEDURE Remove*(path: STRING);
+VAR why: INTEGER;
+BEGIN ASSERT(F.Remove(path, why) = IO.Ok)
+END Remove;
+END Kit.

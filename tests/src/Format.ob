@@ -1,0 +1,139 @@
+MODULE Format;
+(* Files made by an independent writer (Paper, stored in Fixtures), and every way a
+   file can be damaged. No failed open may change the file. *)
+IMPORT KV, X := Fixtures, Kit, Paper, Text;
+
+PROCEDURE Refuse(data: BYTES; want: INTEGER);
+VAR store: KV.Store; value: STRING;
+BEGIN
+  Kit.Write("bad.kv", data);
+  ASSERT(KV.Open(store, "bad.kv") = want);
+  ASSERT(KV.OpenOrCreate(store, "bad.kv") = want);
+  ASSERT(KV.Create(store, "bad.kv") = KV.Exists);
+  ASSERT(KV.Get(store, "a", value) = KV.Closed);
+  ASSERT(Kit.Read("bad.kv") = data)
+END Refuse;
+
+PROCEDURE Hostile;
+BEGIN
+  Refuse(Kit.Hex(X.Duplicate), KV.Corrupt); Refuse(Kit.Hex(X.Unordered), KV.Corrupt);
+  Refuse(Kit.Hex(X.NoKey), KV.Corrupt); Refuse(Kit.Hex(X.LongKey), KV.Corrupt);
+  Refuse(Kit.Hex(X.LongValue), KV.Corrupt); Refuse(Kit.Hex(X.HugeValue), KV.Corrupt);
+  Refuse(Kit.Hex(X.HugeKey), KV.Corrupt); Refuse(Kit.Hex(X.CountHigh), KV.Corrupt);
+  Refuse(Kit.Hex(X.CountHuge), KV.Corrupt); Refuse(Kit.Hex(X.CountLow), KV.Corrupt);
+  Refuse(Kit.Hex(X.CutRecord), KV.Corrupt); Refuse(Kit.Hex(X.LengthLow), KV.Corrupt);
+  Refuse(Kit.Hex(X.Trailing), KV.Corrupt); Refuse(Kit.Hex(X.BodySum), KV.Corrupt);
+  Refuse(Kit.Hex(X.HeaderSum), KV.Corrupt); Refuse(Kit.Hex(X.LengthHigh), KV.Truncated);
+  Refuse(Kit.Hex(X.Version0), KV.Unsupported); Refuse(Kit.Hex(X.Version2), KV.Unsupported);
+  Refuse(Kit.Hex(X.Prose), KV.NotAStore)
+END Hostile;
+
+(* CRC-32 finds every change confined to 32 bits in a row, so each flip must be
+   seen. Only a wrong magic says the file is something else. *)
+PROCEDURE Damage;
+VAR data: BYTES; i: INTEGER;
+BEGIN
+  data := Kit.Hex(X.Small);
+  FOR i := 0 TO LEN(data) - 1 DO
+    Refuse(Kit.Damaged(data, i, -1, 0), KV.Truncated);
+    IF i < 8 THEN Refuse(Kit.Damaged(data, LEN(data), i, 255), KV.NotAStore)
+    ELSE
+      Refuse(Kit.Damaged(data, LEN(data), i, 255), KV.Corrupt);
+      Refuse(Kit.Damaged(data, LEN(data), i, 1), KV.Corrupt)
+    END
+  END
+END Damage;
+
+PROCEDURE Same(fixture: STRING; count: INTEGER);
+VAR store, copy: KV.Store; cursor: KV.Cursor; key, value: BYTES; n: INTEGER;
+BEGIN
+  Kit.Write("good.kv", Kit.Hex(fixture));
+  ASSERT(KV.Open(store, "good.kv") = KV.Ok); ASSERT(KV.Count(store) = count);
+  (* Copy the entries in descending order: the file must come out the same. *)
+  ASSERT(KV.Create(copy, "copy.kv") = KV.Ok);
+  WHILE KV.Count(copy) < count DO
+    KV.ScanBytes(store, key, cursor); n := count - KV.Count(copy);
+    WHILE n > 0 DO ASSERT(KV.NextBytes(cursor, key, value) = KV.Ok); DEC(n) END;
+    ASSERT(KV.PutBytes(copy, key, value) = KV.Ok);
+    key := Text.Encode("")
+  END;
+  ASSERT(KV.Commit(copy) = KV.Ok);
+  ASSERT(Kit.Read("copy.kv") = Kit.Hex(fixture));
+  ASSERT((KV.Close(copy) = KV.Ok) & (KV.Close(store) = KV.Ok));
+  Kit.Remove("copy.kv")
+END Same;
+
+PROCEDURE Values;
+VAR store: KV.Store; value: STRING; data: BYTES;
+BEGIN
+  Kit.Write("good.kv", Kit.Hex(X.Small));
+  ASSERT(KV.Open(store, "good.kv") = KV.Ok);
+  ASSERT((KV.Get(store, "a", value) = KV.Ok) & (value = "1"));
+  ASSERT((KV.Get(store, "b", value) = KV.Ok) & (value = ""));
+  ASSERT((KV.Get(store, "é", value) = KV.Ok) & (value = "ü€😀"));
+  ASSERT(KV.Close(store) = KV.Ok);
+  Kit.Write("good.kv", Kit.Hex(X.Binary));
+  ASSERT(KV.Open(store, "good.kv") = KV.Ok);
+  ASSERT((KV.GetBytes(store, Kit.Hex("00"), data) = KV.Ok) & (data = Kit.Hex("ff00")));
+  ASSERT((KV.GetBytes(store, Kit.Hex("fffe"), data) = KV.Ok) & (data = Kit.Hex("80")));
+  ASSERT((KV.GetBytes(store, Kit.Hex("610062"), data) = KV.Ok) & (data = Kit.Hex("78")));
+  ASSERT(KV.Close(store) = KV.Ok)
+END Values;
+
+PROCEDURE NotText;
+VAR store: KV.Store; cursor: KV.Cursor; key, value: STRING; k, v: BYTES;
+BEGIN
+  Kit.Write("good.kv", Kit.Hex(X.TextKeyOnly));
+  ASSERT(KV.Open(store, "good.kv") = KV.Ok);
+  KV.Scan(store, "", cursor);
+  ASSERT((KV.Next(cursor, key, value) = KV.Ok) & (key = "a") & (value = "1"));
+  ASSERT(KV.Get(store, "b", value) = KV.NotText); ASSERT(value = "1");
+  ASSERT(KV.Next(cursor, key, value) = KV.NotText); ASSERT(KV.Next(cursor, key, value) = KV.NotText);
+  ASSERT((key = "a") & (value = "1"));
+  ASSERT((KV.NextBytes(cursor, k, v) = KV.Ok) & (v = Kit.Hex("c3")));
+  ASSERT((KV.Next(cursor, key, value) = KV.Ok) & (key = "c") & (value = "3"));
+  ASSERT(KV.Next(cursor, key, value) = KV.End); ASSERT(KV.Next(cursor, key, value) = KV.End);
+  ASSERT((key = "c") & (value = "3"));
+  ASSERT(KV.Close(store) = KV.Ok)
+END NotText;
+
+(* Both writers make the same files. *)
+PROCEDURE Agree;
+VAR file: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 22 DO
+    CASE i OF
+      0: file := X.Empty
+    | 1: file := X.Small
+    | 2: file := X.Binary
+    | 3: file := X.TextKeyOnly
+    | 4: file := X.Duplicate
+    | 5: file := X.Unordered
+    | 6: file := X.NoKey
+    | 7: file := X.LongKey
+    | 8: file := X.LongValue
+    | 9: file := X.HugeValue
+    | 10: file := X.HugeKey
+    | 11: file := X.CountHigh
+    | 12: file := X.CountHuge
+    | 13: file := X.CountLow
+    | 14: file := X.CutRecord
+    | 15: file := X.Version0
+    | 16: file := X.Version2
+    | 17: file := X.LengthHigh
+    | 18: file := X.LengthLow
+    | 19: file := X.Trailing
+    | 20: file := X.BodySum
+    | 21: file := X.HeaderSum
+    | 22: file := X.Prose
+    END;
+    ASSERT(Paper.Fixture(i) = Kit.Hex(file))
+  END
+END Agree;
+
+PROCEDURE Run*;
+BEGIN
+  Agree; Same(X.Empty, 0); Same(X.Small, 3); Same(X.Binary, 4);
+  Values; NotText; Hostile; Damage
+END Run;
+END Format.

@@ -1,0 +1,149 @@
+MODULE KV;
+IMPORT F := IO.Files, D := IO.Directories, IO, Text, M := Bytes.Managed, Bytes;
+
+(* Every use of the file system. *)
+
+CONST Attempts = 100;
+
+PROCEDURE FromReason(reason: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF reason = F.Missing THEN status := NotFound
+  ELSIF reason = F.Exists THEN status := Exists
+  ELSIF reason = F.InvalidPath THEN status := InvalidPath
+  ELSIF reason = F.Denied THEN status := Denied
+  ELSIF reason = F.StorageFull THEN status := NoSpace
+  ELSIF reason = F.TooLarge THEN status := TooLarge
+  ELSIF reason = F.NoMemory THEN status := NoMemory
+  ELSIF reason = F.Unsupported THEN status := Unsupported
+  ELSIF reason = F.IsDirectory THEN status := NotAStore
+  ELSE status := Failed
+  END
+RETURN status
+END FromReason;
+
+(* FALSE for a folder, a pipe or a device, which are never read: opening a pipe would wait for a writer. The kind of a link's target is
+   not known here. *)
+PROCEDURE Readable(path: STRING): BOOLEAN;
+VAR info: D.Info; why: INTEGER;
+RETURN (D.Inspect(path, info, why) # IO.Ok) OR (info.kind = D.Regular) OR (info.kind = D.Link)
+END Readable;
+
+PROCEDURE Load(s: Handle): INTEGER;
+VAR data: BYTES; report: F.Report; status: INTEGER;
+BEGIN
+  IF ~Readable(s.path) THEN status := NotAStore
+  ELSIF F.ReadAll(s.path, s.limits.maxFileBytes, data, report) = IO.Ok THEN status := Decode(s, data)
+  ELSE
+    status := FromReason(report.reason);
+    (* Not a regular file. *)
+    IF status = Unsupported THEN status := NotAStore END
+  END
+RETURN status
+END Load;
+
+(* Stops at the first failure. *)
+PROCEDURE Write(VAR f: F.File; data: BYTES): INTEGER;
+VAR block: ARRAY 4096 OF BYTE; from, part: Bytes.Range; sent, status: INTEGER;   (* LIMITS.md#blocks-for-copying *)
+BEGIN
+  status := Ok;
+  WHILE (from.start < LEN(data)) & (status = Ok) DO
+    from.count := LEN(data) - from.start;
+    IF from.count > LEN(block) THEN from.count := LEN(block) END;
+    part.count := from.count;
+    ASSERT(M.CopyFrom(data, from, block, 0));
+    IF F.WriteAllRange(f, block, part, sent) # IO.Ok THEN status := FromReason(F.Reason(f)) END;
+    INC(from.start, from.count)
+  END
+RETURN status
+END Write;
+
+(* Write data and ask the system to put it on the disk. *)
+PROCEDURE WriteThrough(VAR f: F.File; data: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Write(f, data);
+  IF (status = Ok) & (F.Sync(f) # IO.Ok) THEN status := FromReason(F.Reason(f)) END
+RETURN status
+END WriteThrough;
+
+(* A path that no longer leads to our file means someone else changed it. *)
+PROCEDURE Refused(reason: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := FromReason(reason);
+  IF (status = NotFound) OR (status = NotAStore) OR (status = Unsupported) THEN status := Conflict END
+RETURN status
+END Refused;
+
+(* Ok only if the file holds exactly what this store last saw or tried to write. *)
+PROCEDURE Untouched(s: Handle): INTEGER;
+VAR now: BYTES; report: F.Report; limit, status: INTEGER;
+BEGIN
+  limit := LEN(s.disk);
+  IF s.uncertain & (LEN(s.attempt) > limit) THEN limit := LEN(s.attempt) END;
+  IF ~Readable(s.path) THEN status := Conflict
+  ELSIF F.ReadAll(s.path, limit, now, report) # IO.Ok THEN
+    (* Longer than anything we wrote. *)
+    IF report.reason = F.TooLarge THEN status := Conflict ELSE status := Refused(report.reason) END
+  ELSIF now = s.disk THEN status := Ok
+  ELSIF s.uncertain & (now = s.attempt) THEN s.disk := now; status := Ok
+  ELSE status := Conflict
+  END
+RETURN status
+END Untouched;
+
+(* The new content is written and flushed beside the file first and the check comes
+   last, so that as little as possible lies between the check and the rename. If
+   the rename may have happened but is not known to be on the disk, the changes
+   stay pending, and the next commit writes a new file rather than trust it. *)
+PROCEDURE Publish(s: Handle; next: Run): INTEGER;
+VAR r: F.Replacement; f: F.File; report, ignored: F.Report; status: INTEGER;
+BEGIN
+  IF F.BeginReplace(r, f, s.path, report) # IO.Ok THEN status := Refused(report.reason)
+  ELSE
+    status := WriteThrough(f, next.data);
+    IF status = Ok THEN status := Untouched(s) END;
+    IF status # Ok THEN
+      IF F.CancelReplace(r, ignored) # IO.Ok THEN (* The first failure is the one to report. *)
+      END
+    ELSIF F.FinishDurable(r, report) = IO.Ok THEN Settle(s, next)
+    ELSIF report.publication # F.NotPublished THEN
+      s.uncertain := TRUE; s.attempt := next.data; status := Uncertain
+    ELSIF report.reason = F.Unsupported THEN status := Unsupported
+    ELSE status := Refused(report.reason)
+    END
+  END
+RETURN status
+END Publish;
+
+(* Put an empty store at the path, only if nothing is there. The file is written
+   under a name of its own and then renamed, so nobody can see half of it. That
+   rename cannot be flushed: only a replacement flushes the folder. So the file is
+   then replaced by itself, and until that is done its name may not last. *)
+PROCEDURE MakeFile(s: Handle): INTEGER;
+VAR f: F.File; name: STRING; why, n, status: INTEGER; present: BOOLEAN; next: Run;
+BEGIN
+  s.bytes := HeaderSize; Encode(s, next);
+  IF (D.CheckExists(s.path, present, why) = IO.Ok) & present THEN status := Exists
+  ELSE
+    REPEAT
+      name := s.path + ".new" + Text.FromInt(n); INC(n);
+      IF F.Create(f, name) = IO.Ok THEN status := Ok ELSE status := FromReason(F.Reason(f)) END
+    UNTIL (status # Exists) OR (n = Attempts);
+    IF status = Exists THEN status := Failed
+    ELSIF status = Ok THEN
+      status := WriteThrough(f, next.data);
+      IF (F.Close(f) # IO.Ok) & (status = Ok) THEN status := FromReason(F.Reason(f)) END;
+      IF (status = Ok) & (F.Rename(name, s.path, FALSE, why) # IO.Ok) THEN status := FromReason(why) END;
+      IF status = Ok THEN
+        s.disk := next.data; status := Publish(s, next);
+        IF (status # Ok) & (status # Conflict) THEN status := Uncertain END
+      ELSIF F.Remove(name, why) # IO.Ok THEN (* The first failure is the one to report. *)
+      END
+    END
+  END
+RETURN status
+END MakeFile;
+
+END KV.

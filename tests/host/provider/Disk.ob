@@ -1,0 +1,74 @@
+MODULE Disk;
+(* The files behind the scripted Host.Files, and the failures to give. Reasons
+   and statuses are those of the compiler's platform/FILES.md. *)
+
+CONST
+  Size = 16;
+  (* Operations that can be told to fail. *)
+  Write* = 0; Shut* = 1; Install* = 2; Read* = 3; Move* = 4; Open* = 5; Flush* = 6; Folder* = 7;
+
+TYPE Slot* = RECORD name*: STRING; data*: BYTES; used*: BOOLEAN END;
+
+VAR
+  files*: ARRAY Size OF Slot;
+  reason*, after*: ARRAY 8 OF INTEGER;
+  unknown*, lands*: BOOLEAN;
+
+(* Fail operation op once, after skipping some calls of it. *)
+PROCEDURE Fail*(op, skip, why: INTEGER);
+BEGIN reason[op] := why; after[op] := skip
+END Fail;
+
+(* The next failed Install is ambiguous, and the new file is there or not. *)
+PROCEDURE Ambiguous*(there: BOOLEAN);
+BEGIN reason[Install] := 13; after[Install] := 0; unknown := TRUE; lands := there
+END Ambiguous;
+
+PROCEDURE Settled*;
+BEGIN unknown := FALSE; lands := FALSE
+END Settled;
+
+PROCEDURE Asked*(op: INTEGER): INTEGER;
+VAR why: INTEGER;
+BEGIN
+  IF reason[op] # 0 THEN
+    IF after[op] = 0 THEN why := reason[op]; reason[op] := 0 ELSE DEC(after[op]) END
+  END
+RETURN why
+END Asked;
+
+PROCEDURE Find*(name: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  WHILE (i < Size) & ~(files[i].used & (files[i].name = name)) DO INC(i) END
+RETURN i
+END Find;
+
+PROCEDURE Exists*(name: STRING): BOOLEAN;
+RETURN Find(name) < Size
+END Exists;
+
+PROCEDURE Put*(name: STRING; data: BYTES);
+VAR i: INTEGER;
+BEGIN
+  i := Find(name);
+  IF i = Size THEN i := 0; WHILE files[i].used DO INC(i) END END;
+  files[i].used := TRUE; files[i].name := name; files[i].data := data
+END Put;
+
+PROCEDURE Get*(name: STRING): BYTES;
+RETURN files[Find(name)].data
+END Get;
+
+PROCEDURE Drop*(name: STRING);
+VAR none: BYTES;
+BEGIN files[Find(name)].data := none; files[Find(name)].used := FALSE
+END Drop;
+
+PROCEDURE Count*(): INTEGER;
+VAR i, n: INTEGER;
+BEGIN
+  FOR i := 0 TO Size - 1 DO IF files[i].used THEN INC(n) END END
+RETURN n
+END Count;
+END Disk.

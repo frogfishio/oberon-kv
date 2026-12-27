@@ -1,0 +1,84 @@
+MODULE Growth;
+(* Many small entries, put in no order, and deleted in every order that a queue or a cache may have. The time has to grow with their
+   number, not with its square: 240 seconds are far more than all of it needs, also on a busy computer. *)
+IMPORT KV, Text, Time;
+
+CONST
+  Entries = 50000; Most = 240000;
+  Queue = 10000;
+  (* The orders of the deletes. *)
+  Up = 0; Down = 1; MiddleUp = 2; MiddleDown = 3; NoOrder = 4; EvenThenOdd = 5; Orders = 6;
+
+VAR clock: Time.Clock; start: Time.Instant;
+
+PROCEDURE InTime(): BOOLEAN;
+VAR d: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, d))
+RETURN Time.InMilliseconds(d) < Most
+END InTime;
+
+(* 7919 and 1000003 are prime, so each i below the second gives another key. *)
+PROCEDURE Key(i: INTEGER): STRING;
+RETURN "user." + Text.FromInt(i * 7919 MOD 1000003)
+END Key;
+
+(* In the order of i, and none begins with another one. *)
+PROCEDURE Ticket(i: INTEGER): STRING;
+RETURN Text.FromInt(1000000 + i)
+END Ticket;
+
+(* The number of the entry that is deleted as the k-th of n. *)
+PROCEDURE Turn(order, k, n: INTEGER): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  CASE order OF
+    Up: i := k
+  | Down: i := n - 1 - k
+  | MiddleUp: i := (n DIV 2 + k) MOD n
+  | MiddleDown: i := (n DIV 2 - 1 - k) MOD n
+  | NoOrder: i := k * 7919 MOD n
+  | EvenThenOdd: IF 2 * k < n THEN i := 2 * k ELSE i := 2 * k - n + 1 END
+  END
+RETURN i
+END Turn;
+
+(* Delete every entry, without a commit. After each one look for the first entry, and for the one at the place of the deleted one, so
+   that every scan has to pass what is gone. If refill, a new entry follows each deleted one, as in a queue. *)
+PROCEDURE Empty(order: INTEGER; committed, refill: BOOLEAN);
+VAR store: KV.Store; limits: KV.Limits; c: KV.Cursor; key, value: STRING; i, k, first, status: INTEGER; gone: ARRAY Queue OF BOOLEAN;
+BEGIN
+  KV.Defaults(limits); limits.maxEntries := Queue; ASSERT(KV.OpenWith(store, "queue.kv", KV.EitherWay, limits) = KV.Ok);
+  FOR i := 0 TO Queue - 1 DO ASSERT(KV.Put(store, Ticket(i), "") = KV.Ok) END;
+  IF committed THEN ASSERT(KV.Commit(store) = KV.Ok) END;
+  first := 0;
+  FOR k := 0 TO Queue - 1 DO
+    i := Turn(order, k, Queue); gone[i] := TRUE; ASSERT(KV.Delete(store, Ticket(i)) = KV.Ok);
+    IF refill THEN ASSERT(KV.Put(store, Ticket(Queue + k), "") = KV.Ok) END;
+    WHILE (first < Queue) & gone[first] DO INC(first) END;
+    KV.Scan(store, "", c); status := KV.Next(c, key, value);
+    IF (first = Queue) & ~refill THEN ASSERT(status = KV.End) ELSE ASSERT((status = KV.Ok) & (key = Ticket(first))) END;
+    KV.Scan(store, Ticket(i), c); ASSERT((KV.Next(c, key, value) = KV.End) & InTime()) (* deleted *)
+  END;
+  ASSERT(KV.Count(store) = Queue * ORD(refill)); KV.Discard(store); ASSERT(KV.OpenWith(store, "queue.kv", KV.MustExist, limits) = KV.Ok);
+  ASSERT(KV.Count(store) = Queue); KV.Discard(store)
+END Empty;
+
+PROCEDURE Run*;
+VAR store: KV.Store; limits: KV.Limits; cursor: KV.Cursor; key, value, last: STRING; i, seen, order: INTEGER;
+BEGIN
+  Time.System(clock); Time.Now(clock, start);
+  FOR order := 0 TO Orders - 1 DO Empty(order, TRUE, FALSE); Empty(order, FALSE, ODD(order)) END; Empty(Up, TRUE, TRUE);
+  KV.Defaults(limits); limits.maxEntries := Entries;
+  ASSERT(KV.OpenWith(store, "growth.kv", KV.MustBeNew, limits) = KV.Ok);
+  FOR i := 1 TO Entries DO ASSERT((KV.Put(store, Key(i), Text.FromInt(i)) = KV.Ok) & InTime()) (* put *) END;
+  FOR i := 1 TO Entries BY 2 DO ASSERT((KV.Delete(store, Key(i)) = KV.Ok) & InTime()) (* delete *) END;
+  ASSERT(KV.Commit(store) = KV.Ok); ASSERT(KV.Close(store) = KV.Ok);
+  ASSERT(KV.OpenWith(store, "growth.kv", KV.MustExist, limits) = KV.Ok); ASSERT(KV.Count(store) = Entries DIV 2);
+  FOR i := 2 TO Entries BY 2 DO
+    ASSERT((KV.Get(store, Key(i), value) = KV.Ok) & (value = Text.FromInt(i)) & InTime()) (* get *)
+  END;
+  KV.Scan(store, "", cursor);
+  WHILE KV.Next(cursor, key, value) = KV.Ok DO ASSERT((last < key) & InTime()) (* scan *); last := key; INC(seen) END;
+  ASSERT(seen = Entries DIV 2); ASSERT(KV.Close(store) = KV.Ok)
+END Run;
+END Growth.
